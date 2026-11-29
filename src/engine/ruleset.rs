@@ -3,7 +3,7 @@
 use crate::error::Result;
 use crate::operators::{compile_operator, Operator};
 use crate::parser::{
-    Action, Directive, FlowAction, MetadataAction, OperatorName, OperatorSpec, Parser,
+    Action, DataAction, Directive, FlowAction, MetadataAction, OperatorName, OperatorSpec, Parser,
     RuleEngineMode as ParserRuleEngineMode, RuleIdSelector, Selection, UpdateTargetById,
     VariableName, VariableSpec, XmlTarget,
 };
@@ -46,6 +46,18 @@ pub struct CompiledRule {
     /// The rule's place in its phase's [`LiteralIndex`], when its operator
     /// says which literals a matching value contains.
     pub literal: Option<u16>,
+    /// The rule carries `multiMatch`. Worked out once from `actions`, which
+    /// do not change after compilation: `evaluate_rule` asks for every rule.
+    pub multi_match: bool,
+    /// The rule carries `capture`, likewise.
+    pub capture: bool,
+    /// [`super::control::tag_bloom`] of `tags`.
+    pub tag_bloom: u64,
+    /// One key per entry of `variables`: the same key for the same variable
+    /// and selection across the ruleset, so that the phase's cache of
+    /// resolved values finds a spec by index rather than by comparing it with
+    /// every spec resolved so far. Empty until compilation ends.
+    pub variable_keys: Vec<u32>,
 }
 
 /// The literals of every rule of a phase that has some, in one automaton: one
@@ -79,6 +91,24 @@ impl LiteralIndex {
 /// matches what the pattern does not; a macro makes the operand per request; a
 /// count is not a value of the request: such rules get neither and run on
 /// every value. Done last, once the targets are final.
+/// Gives every distinct (variable, selection) of the ruleset a key, after
+/// `SecRuleUpdateTargetById` has made the variables final.
+fn key_variables(ruleset: &mut CompiledRuleset) {
+    let mut keys: HashMap<(VariableName, Option<Selection>), u32> = HashMap::new();
+    for rules in ruleset.rules.by_phase.values_mut() {
+        for rule in rules.iter_mut() {
+            rule.variable_keys = rule
+                .variables
+                .iter()
+                .map(|v| {
+                    let next = u32::try_from(keys.len()).unwrap_or(u32::MAX);
+                    *keys.entry((v.name, v.selection.clone())).or_insert(next)
+                })
+                .collect();
+        }
+    }
+}
+
 fn index_prefilter(ruleset: &mut CompiledRuleset) {
     for (phase, rules) in ruleset.rules.by_phase.iter_mut() {
         let mut patterns: Vec<Vec<u8>> = Vec::new();
@@ -339,7 +369,7 @@ impl CompiledRuleset {
                     let (operator, operator_negated) =
                         compile_operator_reporting(&rule.operator, &id)?;
 
-                    let tags = rule
+                    let tags: Vec<String> = rule
                         .actions
                         .iter()
                         .filter_map(|a| match a {
@@ -357,7 +387,15 @@ impl CompiledRuleset {
                         operator_negated,
                         operator_spec,
                         transformations,
+                        multi_match: has_action(&rule.actions, |a| {
+                            matches!(a, Action::Flow(FlowAction::MultiMatch))
+                        }),
+                        capture: has_action(&rule.actions, |a| {
+                            matches!(a, Action::Data(DataAction::Capture))
+                        }),
                         actions: rule.actions,
+                        tag_bloom: super::control::tag_bloom(tags.iter().map(String::as_str)),
+                        variable_keys: Vec::new(),
                         tags,
                         is_chain,
                         chain_next: None,
@@ -408,8 +446,16 @@ impl CompiledRuleset {
                         operator_negated: false,
                         operator_spec,
                         transformations,
+                        multi_match: has_action(&sec_action.actions, |a| {
+                            matches!(a, Action::Flow(FlowAction::MultiMatch))
+                        }),
+                        capture: has_action(&sec_action.actions, |a| {
+                            matches!(a, Action::Data(DataAction::Capture))
+                        }),
                         actions: sec_action.actions,
                         tags: Vec::new(),
+                        tag_bloom: 0,
+                        variable_keys: Vec::new(),
                         is_chain: false,
                         chain_next: None,
                         need: None,
@@ -434,6 +480,7 @@ impl CompiledRuleset {
         }
 
         apply_target_updates(&mut ruleset, &target_updates);
+        key_variables(&mut ruleset);
         index_prefilter(&mut ruleset);
 
         Ok(ruleset)
@@ -743,6 +790,10 @@ fn extract_id(actions: &[Action]) -> Option<String> {
     None
 }
 
+fn has_action(actions: &[Action], is: impl Fn(&Action) -> bool) -> bool {
+    actions.iter().any(is)
+}
+
 /// Check if chain action is present.
 fn has_chain(actions: &[Action]) -> bool {
     actions
@@ -771,6 +822,34 @@ fn extract_transformations(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn variables_have_one_key_per_selection_across_the_ruleset() {
+        let rules = r#"
+            SecRule ARGS:a|ARGS:b "@contains x" "id:1,phase:2,pass"
+            SecRule ARGS:a|REQUEST_HEADERS "@contains y" "id:2,phase:2,pass"
+            SecRule ARGS:/^a$/ "@contains z" "id:3,phase:1,pass"
+            SecRule ARGS:b "@contains w" "id:4,phase:1,pass"
+        "#;
+        let ruleset = CompiledRuleset::from_string(rules).unwrap();
+        let phase2 = ruleset.rules_for_phase(Phase::RequestBody);
+        let phase1 = ruleset.rules_for_phase(Phase::RequestHeaders);
+        let (a, b) = (phase2[0].variable_keys[0], phase2[0].variable_keys[1]);
+        assert_ne!(a, b);
+        assert_eq!(phase2[1].variable_keys[0], a, "ARGS:a again");
+        assert_ne!(phase2[1].variable_keys[1], a);
+        assert_ne!(
+            phase1[0].variable_keys[0], a,
+            "a regex selection is not the key a"
+        );
+        assert_eq!(
+            phase1[1].variable_keys[0], b,
+            "keys are shared across phases"
+        );
+        for rule in phase1.iter().chain(phase2) {
+            assert_eq!(rule.variable_keys.len(), rule.variables.len());
+        }
+    }
 
     #[test]
     fn test_compile_simple_rule() {

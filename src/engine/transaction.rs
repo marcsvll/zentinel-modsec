@@ -17,7 +17,6 @@ use crate::actions::{
 };
 use crate::error::Result;
 use crate::operators::{compile_operator_with_bytes, Operator};
-use crate::parser::{Action, DataAction, FlowAction};
 use crate::variables::{
     is_excluded, Collection, MutableCollection, RequestData, ResponseData, TxCollection,
     VariableResolver,
@@ -675,7 +674,7 @@ impl Transaction {
                     Some(start) if chain_state.in_chain => (&rules[start].id, idx - start),
                     _ => (&rule.id, 0),
                 };
-                let captured = has_capture(rule);
+                let captured = rule.capture;
                 for (var, caps) in &outcome.matches {
                     if captured {
                         self.store_captures(var.portion.clone(), caps);
@@ -897,15 +896,17 @@ impl Transaction {
         // this transaction. The check is hoisted so rules with no exclusion --
         // effectively all of them -- pay one comparison rather than a scan per
         // variable.
-        let filter_targets = self
-            .controls
-            .has_target_removals(rule.id.as_deref(), &rule.tags);
+        let filter_targets =
+            self.controls
+                .has_target_removals(rule.id.as_deref(), &rule.tags, rule.tag_bloom);
 
         // The request does not change during a phase, so what a spec selects
         // from it is resolved once per phase and borrowed here (see
         // `PhaseCache`); TX and the matched variables are resolved every time.
-        for spec in &rule.variables {
-            cache.resolved.prepare(&resolver, spec);
+        for (i, spec) in rule.variables.iter().enumerate() {
+            cache
+                .resolved
+                .prepare(&resolver, spec, rule.variable_keys.get(i).copied());
         }
         let PhaseCache {
             resolved,
@@ -924,8 +925,8 @@ impl Transaction {
         // Name, value and, for a value shared by the phase, where it is kept.
         let mut all_values: Vec<NamedValue<'_>> = Vec::new();
         let mut any_excluded = false;
-        for spec in &rule.variables {
-            let slot = resolved_values.slot(spec);
+        for (i, spec) in rule.variables.iter().enumerate() {
+            let slot = resolved_values.slot(spec, rule.variable_keys.get(i).copied());
             let resolved: Cow<'_, [(Vec<u8>, Vec<u8>)]> = match slot {
                 Some(slot) => Cow::Borrowed(resolved_values.values(slot)),
                 None => Cow::Owned(resolver.resolve_unfiltered(spec)),
@@ -936,9 +937,13 @@ impl Transaction {
                     return false;
                 }
                 if filter_targets
-                    && self
-                        .controls
-                        .is_target_removed(rule.id.as_deref(), &rule.tags, spec, name)
+                    && self.controls.is_target_removed(
+                        rule.id.as_deref(),
+                        &rule.tags,
+                        rule.tag_bloom,
+                        spec,
+                        name,
+                    )
                 {
                     any_excluded = true;
                     return false;
@@ -959,7 +964,7 @@ impl Transaction {
                             Some(transformed.candidates(
                                 slot,
                                 &rule.transformations,
-                                has_multi_match(rule),
+                                rule.multi_match,
                                 values,
                                 need.is_some(),
                                 literal.map(|(_, index)| index),
@@ -1086,7 +1091,7 @@ impl Transaction {
         if let (Some(t), Some(start)) = (timing.as_deref_mut(), compile_start) {
             t.operator_compile_ns = nanos(start.elapsed());
         }
-        let multi_match = has_multi_match(rule);
+        let multi_match = rule.multi_match;
         let mut matches: Vec<(MatchedVariable, Vec<Vec<u8>>)> = Vec::new();
         for (name, value, at) in all_values {
             let transform_start = timing.is_some().then(Instant::now);
@@ -1283,19 +1288,6 @@ fn first_value(values: Option<Vec<&[u8]>>) -> Vec<u8> {
     values
         .and_then(|v| v.first().map(|s| s.to_vec()))
         .unwrap_or_default()
-}
-
-/// Whether a rule carries the `capture` action.
-fn has_multi_match(rule: &CompiledRule) -> bool {
-    rule.actions
-        .iter()
-        .any(|a| matches!(a, Action::Flow(FlowAction::MultiMatch)))
-}
-
-fn has_capture(rule: &CompiledRule) -> bool {
-    rule.actions
-        .iter()
-        .any(|a| matches!(a, Action::Data(DataAction::Capture)))
 }
 
 /// A `setvar` operand as libmodsecurity reads it (`stoi`, or 0 when that

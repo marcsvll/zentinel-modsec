@@ -38,6 +38,9 @@ pub(crate) struct PhaseCache {
 #[derive(Default)]
 pub(crate) struct Resolved {
     entries: Vec<Entry>,
+    /// By variable key (`CompiledRule::variable_keys`): the slot plus one, 0
+    /// for a key not prepared in this phase.
+    by_key: Vec<u32>,
 }
 
 /// A resolved value: the slot of its variable and its position there.
@@ -390,21 +393,41 @@ impl Resolved {
     /// Resolve this spec's values if no rule of the phase has asked for them
     /// yet. Nothing to do for a variable that can change while the phase runs
     /// (`TX`, `MATCHED_VAR`, ...): those are resolved again by every rule.
-    pub(crate) fn prepare(&mut self, resolver: &VariableResolver<'_>, spec: &VariableSpec) {
-        if fixed_for_the_phase(spec.name) && self.slot(spec).is_none() {
-            self.entries.push(Entry {
-                name: spec.name,
-                selection: spec.selection.clone(),
-                values: resolver.resolve_unfiltered(spec),
-            });
+    ///
+    /// `key` is the spec's variable key, when the rule has keys.
+    pub(crate) fn prepare(
+        &mut self,
+        resolver: &VariableResolver<'_>,
+        spec: &VariableSpec,
+        key: Option<u32>,
+    ) {
+        if !fixed_for_the_phase(spec.name) || self.slot(spec, key).is_some() {
+            return;
+        }
+        self.entries.push(Entry {
+            name: spec.name,
+            selection: spec.selection.clone(),
+            values: resolver.resolve_unfiltered(spec),
+        });
+        if let Some(key) = key.and_then(|k| usize::try_from(k).ok()) {
+            if self.by_key.len() <= key {
+                self.by_key.resize(key + 1, 0);
+            }
+            self.by_key[key] = u32::try_from(self.entries.len()).unwrap_or(0);
         }
     }
 
     /// Where this spec's values are kept, once prepared; `None` for a variable
     /// that is not shared.
-    pub(crate) fn slot(&self, spec: &VariableSpec) -> Option<usize> {
-        // A phase of the CRS asks for a few dozen distinct variables; a scan
-        // costs less than hashing the selection would.
+    pub(crate) fn slot(&self, spec: &VariableSpec, key: Option<u32>) -> Option<usize> {
+        if let Some(key) = key {
+            // A key not prepared yet may still name an entry prepared by a
+            // rule without keys: fall through to the scan for those.
+            match self.by_key.get(key as usize).copied() {
+                Some(0) | None => {}
+                Some(slot) => return Some(slot as usize - 1),
+            }
+        }
         self.entries
             .iter()
             .position(|e| e.name == spec.name && e.selection == spec.selection)

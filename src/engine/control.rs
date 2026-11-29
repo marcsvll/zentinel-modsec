@@ -258,6 +258,10 @@ pub struct TransactionControls {
     removed_targets: Vec<(String, VariableSpec)>,
     /// `(tag, parsed target)` pairs from `ctl:ruleRemoveTargetByTag`.
     removed_targets_by_tag: Vec<(String, VariableSpec)>,
+    /// [`tag_bloom`] of the tags in `removed_targets_by_tag`: a rule whose own
+    /// bloom shares no bit with it carries none of them, which settles the
+    /// question for most rules without comparing a string.
+    removed_tag_bloom: u64,
     request_body_access: Option<bool>,
     request_body_processor: Option<String>,
     /// Unsupported directives already reported, so a rule that fires on every
@@ -297,7 +301,10 @@ impl TransactionControls {
             }
             CtlDirective::RuleRemoveTargetByTag { tag, target } => {
                 match crate::parser::parse_single_variable(&target) {
-                    Ok(spec) => self.removed_targets_by_tag.push((tag, spec)),
+                    Ok(spec) => {
+                        self.removed_tag_bloom |= tag_bloom([tag.as_str()]);
+                        self.removed_targets_by_tag.push((tag, spec));
+                    }
                     Err(_) => {
                         let key = format!("ruleRemoveTargetByTag={tag};{target}");
                         if self.reported.insert(key) {
@@ -363,16 +370,27 @@ impl TransactionControls {
     /// Checked before the per-variable filter so the common case -- no
     /// exclusions at all -- costs one comparison rather than a scan per
     /// variable.
-    pub fn has_target_removals(&self, rule_id: Option<&str>, tags: &[String]) -> bool {
+    ///
+    /// `bloom` is [`tag_bloom`] of `tags`, worked out when the rule was
+    /// compiled.
+    pub fn has_target_removals(&self, rule_id: Option<&str>, tags: &[String], bloom: u64) -> bool {
         let by_id = match rule_id {
             Some(id) => self.removed_targets.iter().any(|(r, _)| r == id),
             None => false,
         };
         by_id
-            || self
-                .removed_targets_by_tag
-                .iter()
-                .any(|(t, _)| tags.contains(t))
+            || self.may_remove_by_tag(bloom)
+                && self
+                    .removed_targets_by_tag
+                    .iter()
+                    .any(|(t, _)| tags.contains(t))
+    }
+
+    /// Whether a rule with this [`tag_bloom`] can carry a tag named by a
+    /// `ctl:ruleRemoveTargetByTag`. `false` is certain; `true` needs the
+    /// tags compared.
+    fn may_remove_by_tag(&self, bloom: u64) -> bool {
+        self.removed_tag_bloom & bloom != 0
     }
 
     /// Whether one resolved value was excluded from this rule by
@@ -397,6 +415,7 @@ impl TransactionControls {
         &self,
         rule_id: Option<&str>,
         tags: &[String],
+        bloom: u64,
         var: &VariableSpec,
         resolved_name: &[u8],
     ) -> bool {
@@ -406,9 +425,10 @@ impl TransactionControls {
                 .any(|(r, target)| r == id && target_matches_resolved(var, target, resolved_name))
         });
         by_id
-            || self.removed_targets_by_tag.iter().any(|(t, target)| {
-                tags.contains(t) && target_matches_resolved(var, target, resolved_name)
-            })
+            || self.may_remove_by_tag(bloom)
+                && self.removed_targets_by_tag.iter().any(|(t, target)| {
+                    tags.contains(t) && target_matches_resolved(var, target, resolved_name)
+                })
     }
 
     /// Whether the request body should be parsed at all.
@@ -420,6 +440,19 @@ impl TransactionControls {
     pub fn request_body_processor(&self) -> Option<&str> {
         self.request_body_processor.as_deref()
     }
+}
+
+/// One bit per tag, picked by an FNV-1a hash of its bytes: two rules whose
+/// blooms share no bit have no tag in common. Worked out once per rule when it
+/// is compiled, and once per `ctl:ruleRemoveTargetByTag` when it fires.
+pub fn tag_bloom<'a>(tags: impl IntoIterator<Item = &'a str>) -> u64 {
+    tags.into_iter().fold(0, |bloom, tag| {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in tag.bytes() {
+            h = (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+        }
+        bloom | 1 << (h % 64)
+    })
 }
 
 /// Whether a resolved value falls under the target named by a `ctl:` argument
@@ -506,6 +539,60 @@ mod tests {
             directive: directive.to_string(),
             value: value.to_string(),
         }
+    }
+
+    fn tags(names: &[&str]) -> (Vec<String>, u64) {
+        (
+            names.iter().map(|t| (*t).to_string()).collect(),
+            tag_bloom(names.iter().copied()),
+        )
+    }
+
+    #[test]
+    fn a_target_removed_by_tag_reaches_only_the_rules_with_that_tag() {
+        // CRS 941010 on an ordinary path: REQUEST_FILENAME leaves the 941xxx rules only.
+        let mut controls = TransactionControls::default();
+        controls.apply(CtlDirective::parse(&ctl(
+            "ruleRemoveTargetByTag",
+            "xss-perf-disable;REQUEST_FILENAME",
+        )));
+        let (xss, xss_bloom) = tags(&["OWASP_CRS", "attack-xss", "xss-perf-disable"]);
+        let (sqli, sqli_bloom) = tags(&["OWASP_CRS", "attack-sqli"]);
+        assert!(controls.has_target_removals(Some("941100"), &xss, xss_bloom));
+        assert!(!controls.has_target_removals(Some("942100"), &sqli, sqli_bloom));
+        let filename = crate::parser::parse_single_variable("REQUEST_FILENAME").unwrap();
+        assert!(controls.is_target_removed(
+            Some("941100"),
+            &xss,
+            xss_bloom,
+            &filename,
+            b"REQUEST_FILENAME"
+        ));
+        assert!(!controls.is_target_removed(
+            Some("942100"),
+            &sqli,
+            sqli_bloom,
+            &filename,
+            b"REQUEST_FILENAME"
+        ));
+        // A bloom that shares every bit still compares the tags: the bloom only
+        // ever says "certainly not".
+        assert!(!controls.has_target_removals(Some("942100"), &sqli, u64::MAX));
+        assert!(!controls.is_target_removed(
+            Some("942100"),
+            &sqli,
+            u64::MAX,
+            &filename,
+            b"REQUEST_FILENAME"
+        ));
+    }
+
+    #[test]
+    fn no_removal_by_tag_means_an_empty_bloom() {
+        let controls = TransactionControls::default();
+        let (xss, xss_bloom) = tags(&["xss-perf-disable"]);
+        assert_ne!(xss_bloom, 0);
+        assert!(!controls.has_target_removals(Some("941100"), &xss, xss_bloom));
     }
 
     #[test]
@@ -641,15 +728,21 @@ mod tests {
         )));
 
         let var = crate::parser::parse_single_variable("REQUEST_HEADERS:User-Agent").unwrap();
-        assert!(controls.is_target_removed(Some("1"), &[], &var, b"REQUEST_HEADERS:User-Agent"));
+        assert!(controls.is_target_removed(Some("1"), &[], 0, &var, b"REQUEST_HEADERS:User-Agent"));
         // Same target, different rule.
-        assert!(!controls.is_target_removed(Some("2"), &[], &var, b"REQUEST_HEADERS:User-Agent"));
+        assert!(!controls.is_target_removed(
+            Some("2"),
+            &[],
+            0,
+            &var,
+            b"REQUEST_HEADERS:User-Agent"
+        ));
 
         let other = crate::parser::parse_single_variable("REQUEST_HEADERS:Referer").unwrap();
-        assert!(!controls.is_target_removed(Some("1"), &[], &other, b"REQUEST_HEADERS:Referer"));
+        assert!(!controls.is_target_removed(Some("1"), &[], 0, &other, b"REQUEST_HEADERS:Referer"));
 
         // Header keys are case insensitive.
-        assert!(controls.is_target_removed(Some("1"), &[], &var, b"REQUEST_HEADERS:user-agent"));
+        assert!(controls.is_target_removed(Some("1"), &[], 0, &var, b"REQUEST_HEADERS:user-agent"));
     }
 
     /// The shape CRS actually uses: the rule targets a whole collection and
@@ -665,8 +758,20 @@ mod tests {
         )));
 
         let whole_args = crate::parser::parse_single_variable("ARGS").unwrap();
-        assert!(controls.is_target_removed(Some("942100"), &[], &whole_args, b"ARGS:json.token"));
-        assert!(!controls.is_target_removed(Some("942100"), &[], &whole_args, b"ARGS:json.query"));
+        assert!(controls.is_target_removed(
+            Some("942100"),
+            &[],
+            0,
+            &whole_args,
+            b"ARGS:json.token"
+        ));
+        assert!(!controls.is_target_removed(
+            Some("942100"),
+            &[],
+            0,
+            &whole_args,
+            b"ARGS:json.query"
+        ));
     }
 
     /// Argument names are case sensitive in ModSecurity, unlike header names.
@@ -680,8 +785,8 @@ mod tests {
         )));
 
         let args = crate::parser::parse_single_variable("ARGS").unwrap();
-        assert!(controls.is_target_removed(Some("1"), &[], &args, b"ARGS:Token"));
-        assert!(!controls.is_target_removed(Some("1"), &[], &args, b"ARGS:token"));
+        assert!(controls.is_target_removed(Some("1"), &[], 0, &args, b"ARGS:Token"));
+        assert!(!controls.is_target_removed(Some("1"), &[], 0, &args, b"ARGS:token"));
     }
 
     /// A keyed target cannot select a scalar variable, which has no members.
@@ -694,7 +799,7 @@ mod tests {
         )));
 
         let uri = crate::parser::parse_single_variable("REQUEST_URI").unwrap();
-        assert!(!controls.is_target_removed(Some("1"), &[], &uri, b"REQUEST_URI"));
+        assert!(!controls.is_target_removed(Some("1"), &[], 0, &uri, b"REQUEST_URI"));
     }
 
     #[test]
@@ -705,15 +810,15 @@ mod tests {
         // Naming the collection with no key excludes every member of it, for
         // a rule targeting the collection or any single member.
         let whole = crate::parser::parse_single_variable("ARGS").unwrap();
-        assert!(controls.is_target_removed(Some("1"), &[], &whole, b"ARGS:token"));
-        assert!(controls.is_target_removed(Some("1"), &[], &whole, b"ARGS:anything"));
+        assert!(controls.is_target_removed(Some("1"), &[], 0, &whole, b"ARGS:token"));
+        assert!(controls.is_target_removed(Some("1"), &[], 0, &whole, b"ARGS:anything"));
 
         let keyed = crate::parser::parse_single_variable("ARGS:token").unwrap();
-        assert!(controls.is_target_removed(Some("1"), &[], &keyed, b"ARGS:token"));
+        assert!(controls.is_target_removed(Some("1"), &[], 0, &keyed, b"ARGS:token"));
 
         // A different collection is untouched.
         let cookies = crate::parser::parse_single_variable("REQUEST_COOKIES").unwrap();
-        assert!(!controls.is_target_removed(Some("1"), &[], &cookies, b"REQUEST_COOKIES:token"));
+        assert!(!controls.is_target_removed(Some("1"), &[], 0, &cookies, b"REQUEST_COOKIES:token"));
     }
 
     #[test]

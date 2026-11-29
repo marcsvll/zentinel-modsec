@@ -19,7 +19,7 @@ pub struct VariableSpec {
 }
 
 /// Selection mode for collection variables.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Selection {
     /// Static key selection (ARGS:foo).
     Key(String),
