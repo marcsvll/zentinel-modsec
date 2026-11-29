@@ -440,17 +440,35 @@ impl Transaction {
         Ok(())
     }
 
-    /// Append data to response body.
+    /// Append data to response body. Dropped when the response's
+    /// `Content-Type` is not one `SecResponseBodyMimeType` lists.
     pub fn append_response_body(&mut self, data: &[u8]) -> Result<()> {
-        self.response.append_body(data);
+        if self.inspects_response_body() {
+            self.response.append_body(data);
+        }
         Ok(())
     }
 
-    /// Process response body (Phase 4).
+    /// Process response body (Phase 4). As in libmodsecurity v3, the phase does
+    /// not run at all when the response's `Content-Type` is not one
+    /// `SecResponseBodyMimeType` lists, its rules that do not read the body
+    /// included.
     pub fn process_response_body(&mut self) -> Result<()> {
         self.phase = Phase::ResponseBody;
+        if !self.inspects_response_body() {
+            return Ok(());
+        }
         self.run_phase(Phase::ResponseBody)?;
         Ok(())
+    }
+
+    /// Whether this response's body is inspected
+    /// ([`CompiledRuleset::inspects_response_body`]), from the `Content-Type`
+    /// added with [`add_response_header`](Self::add_response_header).
+    pub fn inspects_response_body(&self) -> bool {
+        let ct = &self.response.content_type;
+        self.ruleset
+            .inspects_response_body((!ct.is_empty()).then_some(ct.as_slice()))
     }
 
     /// Process logging phase (Phase 5).
@@ -1725,5 +1743,95 @@ mod tests {
             "RESPONSE_STATUS 500 matches ^5\\d{{2}}$"
         );
         assert_eq!(tx.matched_rules(), &["950100".to_string()]);
+    }
+
+    /// A response through phases 3 and 4 with this `Content-Type` (none: no header).
+    fn respond(
+        ruleset: Arc<CompiledRuleset>,
+        content_type: Option<&str>,
+        body: &str,
+    ) -> Transaction {
+        let mut tx = Transaction::new(ruleset, 403);
+        tx.process_uri("/", "GET", "HTTP/1.1").unwrap();
+        tx.process_request_headers().unwrap();
+        tx.process_request_body().unwrap();
+        tx.set_response_status(200);
+        if let Some(ct) = content_type {
+            tx.add_response_header("Content-Type", ct).unwrap();
+        }
+        tx.process_response_headers().unwrap();
+        tx.append_response_body(body.as_bytes()).unwrap();
+        tx.process_response_body().unwrap();
+        tx
+    }
+
+    #[test]
+    fn response_bodies_of_the_listed_media_types_only_are_inspected() {
+        let ruleset = make_ruleset(
+            r#"
+            SecResponseBodyMimeType text/plain text/html
+            SecResponseBodyMimeType "text/xml"
+            SecRule RESPONSE_BODY "@contains secret" "id:951100,phase:4,deny"
+        "#,
+        );
+        for ct in [
+            "text/html",
+            "TEXT/HTML; charset=UTF-8",
+            "text/plain ;x=y",
+            "text/xml",
+        ] {
+            let tx = respond(Arc::clone(&ruleset), Some(ct), "the secret");
+            assert!(tx.has_intervention(), "{ct} is listed");
+        }
+        for ct in [Some("application/json"), Some("text/htmlx"), Some(""), None] {
+            let tx = respond(Arc::clone(&ruleset), ct, "the secret");
+            assert!(!tx.has_intervention(), "{ct:?} is not listed");
+            assert!(!tx.inspects_response_body());
+            assert!(tx.response.body.is_empty(), "{ct:?}: the body is not kept");
+        }
+    }
+
+    #[test]
+    fn without_the_directive_every_response_body_is_inspected() {
+        let ruleset =
+            make_ruleset(r#"SecRule RESPONSE_BODY "@contains secret" "id:951100,phase:4,deny""#);
+        assert!(ruleset.response_body_mime_types().is_none());
+        for ct in [Some("application/json"), Some("image/png"), None] {
+            assert!(
+                respond(Arc::clone(&ruleset), ct, "the secret").has_intervention(),
+                "{ct:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_unlisted_response_skips_the_whole_of_phase_4() {
+        // libmodsecurity v3 returns before evaluating the phase: a phase 4 rule
+        // that does not read the body does not run either.
+        let ruleset = make_ruleset(
+            r#"
+            SecResponseBodyMimeType text/html
+            SecRule RESPONSE_STATUS "@eq 200" "id:959100,phase:4,deny"
+        "#,
+        );
+        assert!(respond(Arc::clone(&ruleset), Some("text/html"), "").has_intervention());
+        assert!(!respond(ruleset, Some("application/json"), "").has_intervention());
+    }
+
+    #[test]
+    fn clear_empties_the_list_and_later_directives_add_to_it() {
+        let only_json = make_ruleset(
+            r#"
+            SecResponseBodyMimeType text/html
+            SecResponseBodyMimeTypesClear
+            SecResponseBodyMimeType application/json
+        "#,
+        );
+        assert!(only_json.inspects_response_body(Some(b"application/json")));
+        assert!(!only_json.inspects_response_body(Some(b"text/html")));
+        let none =
+            make_ruleset("SecResponseBodyMimeType text/html\nSecResponseBodyMimeTypesClear\n");
+        assert_eq!(none.response_body_mime_types().map(|t| t.len()), Some(0));
+        assert!(!none.inspects_response_body(Some(b"text/html")));
     }
 }

@@ -36,6 +36,11 @@ pub enum Directive {
     SecRequestBodyLimit(usize),
     /// SecResponseBodyLimit directive.
     SecResponseBodyLimit(usize),
+    /// SecResponseBodyMimeType directive - media types whose response body is
+    /// inspected, lowercased; each directive adds to the list.
+    SecResponseBodyMimeType(Vec<String>),
+    /// SecResponseBodyMimeTypesClear directive - empties that list.
+    SecResponseBodyMimeTypesClear,
     /// SecUnicodeMapFile directive - the best-fit table of `t:urlDecodeUni`.
     SecUnicodeMapFile {
         /// The mapping file, in ModSecurity's format.

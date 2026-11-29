@@ -167,6 +167,11 @@ impl Parser {
             "secruleupdatetargetbyid" => self.parse_secruleupdatetargetbyid(lexer),
             "secrequestbodyaccess" => self.parse_boolean_directive(lexer, "SecRequestBodyAccess"),
             "secresponsebodyaccess" => self.parse_boolean_directive(lexer, "SecResponseBodyAccess"),
+            "secresponsebodymimetype" => self.parse_secresponsebodymimetype(lexer),
+            "secresponsebodymimetypesclear" => {
+                self.skip_to_end_of_line(lexer);
+                Ok(Directive::SecResponseBodyMimeTypesClear)
+            }
             "include" => self.parse_include(lexer),
             "secunicodemapfile" => self.parse_secunicodemapfile(lexer),
             // Recognized engine-config/metadata directives that have no effect on
@@ -430,6 +435,27 @@ impl Parser {
         self.parse_glob(&resolved_path)?;
 
         Ok(Directive::Include(resolved_path.into()))
+    }
+
+    /// Parse a SecResponseBodyMimeType directive: one or more media types,
+    /// separated by whitespace (also inside one quoted argument, as ModSecurity
+    /// splits its argument on spaces).
+    fn parse_secresponsebodymimetype(&mut self, lexer: &mut Lexer) -> Result<Directive> {
+        let mut types = Vec::new();
+        loop {
+            let arg = self.expect_argument(lexer, "SecResponseBodyMimeType")?;
+            types.extend(arg.split_ascii_whitespace().map(str::to_ascii_lowercase));
+            if !self.peek_more_arguments(lexer) {
+                break;
+            }
+        }
+        if types.is_empty() {
+            return Err(Error::parse(
+                "SecResponseBodyMimeType: expected at least one media type",
+                self.location.to_string(),
+            ));
+        }
+        Ok(Directive::SecResponseBodyMimeType(types))
     }
 
     /// Parse a SecUnicodeMapFile directive: a file and a code page.
@@ -712,6 +738,29 @@ mod tests {
             "normalisePath must be recognized: {:?}",
             rs.err()
         );
+    }
+    #[test]
+    fn response_body_mime_types_are_parsed_lowercased_one_per_word() {
+        let mut parser = Parser::new();
+        parser
+            .parse(
+                "SecResponseBodyMimeType Text/Plain text/html\n\
+                 SecResponseBodyMimeType \"text/xml  application/JSON\"\n\
+                 SecResponseBodyMimeTypesClear\n",
+            )
+            .unwrap();
+        let d = parser.directives();
+        assert!(
+            matches!(&d[0], Directive::SecResponseBodyMimeType(t) if t == &["text/plain", "text/html"])
+        );
+        assert!(
+            matches!(&d[1], Directive::SecResponseBodyMimeType(t) if t == &["text/xml", "application/json"])
+        );
+        assert!(matches!(d[2], Directive::SecResponseBodyMimeTypesClear));
+        assert!(Parser::new().parse("SecResponseBodyMimeType\n").is_err());
+        assert!(Parser::new()
+            .parse("SecResponseBodyMimeType \"  \"\n")
+            .is_err());
     }
     #[test]
     fn include_refuses_recursive_globs() {

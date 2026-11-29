@@ -11,7 +11,7 @@ use crate::prefilter::Need;
 use crate::transformations::{TransformationPipeline, UnicodeMap};
 
 use super::phase::Phase;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 /// A parsed SecRule ready for execution.
@@ -238,6 +238,10 @@ pub struct CompiledRuleset {
     rules: Rules,
     /// Rule engine mode.
     engine_mode: RuleEngineMode,
+    /// The media types whose response body is inspected
+    /// (`SecResponseBodyMimeType`); `None` when no directive set them, and then
+    /// every response body is.
+    response_body_mime_types: Option<BTreeSet<String>>,
 }
 
 /// Rule engine operating mode.
@@ -258,6 +262,7 @@ impl CompiledRuleset {
         Self {
             rules: Rules::new(),
             engine_mode: RuleEngineMode::default(),
+            response_body_mime_types: None,
         }
     }
 
@@ -473,6 +478,17 @@ impl CompiledRuleset {
                 Directive::SecMarker(marker) => {
                     ruleset.rules.add_marker(marker.name);
                 }
+                // In order, wherever they stand: each one adds, a Clear empties.
+                // An empty list that was set inspects no response body.
+                Directive::SecResponseBodyMimeType(types) => {
+                    ruleset
+                        .response_body_mime_types
+                        .get_or_insert_with(BTreeSet::new)
+                        .extend(types);
+                }
+                Directive::SecResponseBodyMimeTypesClear => {
+                    ruleset.response_body_mime_types = Some(BTreeSet::new());
+                }
                 _ => {
                     // Other directives (SecDefaultAction, etc.) handled elsewhere
                 }
@@ -504,6 +520,27 @@ impl CompiledRuleset {
     /// Get engine mode.
     pub fn engine_mode(&self) -> RuleEngineMode {
         self.engine_mode
+    }
+
+    /// Whether a response with this `Content-Type` has its body inspected, as
+    /// libmodsecurity v3 decides it: every body when no `SecResponseBodyMimeType`
+    /// was given; otherwise only the media types listed, compared without the
+    /// parameters (`; charset=...`) and case. A response without the header is
+    /// not inspected once a list is set. An embedding that knows the answer at
+    /// the response headers can skip buffering the body.
+    pub fn inspects_response_body(&self, content_type: Option<&[u8]>) -> bool {
+        let Some(types) = &self.response_body_mime_types else {
+            return true;
+        };
+        let value = content_type.unwrap_or_default();
+        let media = value.split(|&b| b == b';').next().unwrap_or_default();
+        let media = String::from_utf8_lossy(media.trim_ascii()).to_ascii_lowercase();
+        types.contains(&media)
+    }
+
+    /// The media types `SecResponseBodyMimeType` set, `None` when none did.
+    pub fn response_body_mime_types(&self) -> Option<&BTreeSet<String>> {
+        self.response_body_mime_types.as_ref()
     }
 
     /// Get a marker's position within one phase.
