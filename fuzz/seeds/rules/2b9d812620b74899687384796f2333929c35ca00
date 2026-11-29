@@ -1,0 +1,5 @@
+SecResponseBodyAccess On
+SecResponseBodyMimeType text/plain Text/HTML
+SecResponseBodyMimeTypesClear
+SecResponseBodyMimeType "text/xml  application/json"
+SecRule RESPONSE_BODY "@contains secret" "id:1,phase:4,deny"

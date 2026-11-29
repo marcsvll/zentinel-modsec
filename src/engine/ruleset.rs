@@ -526,16 +526,22 @@ impl CompiledRuleset {
     /// libmodsecurity v3 decides it: every body when no `SecResponseBodyMimeType`
     /// was given; otherwise only the media types listed, compared without the
     /// parameters (`; charset=...`) and case. A response without the header is
-    /// not inspected once a list is set. An embedding that knows the answer at
-    /// the response headers can skip buffering the body.
+    /// not inspected once a list is set. A value that holds several types
+    /// separated by commas (two `Content-Type` headers folded into one by a
+    /// proxy) is inspected when any of them is listed: the side of inspecting.
+    /// An embedding that knows the answer at the response headers can skip
+    /// buffering the body.
     pub fn inspects_response_body(&self, content_type: Option<&[u8]>) -> bool {
         let Some(types) = &self.response_body_mime_types else {
             return true;
         };
-        let value = content_type.unwrap_or_default();
-        let media = value.split(|&b| b == b';').next().unwrap_or_default();
-        let media = String::from_utf8_lossy(media.trim_ascii()).to_ascii_lowercase();
-        types.contains(&media)
+        content_type
+            .unwrap_or_default()
+            .split(|&b| b == b',')
+            .any(|one| {
+                let media = one.split(|&b| b == b';').next().unwrap_or_default();
+                types.contains(&String::from_utf8_lossy(media.trim_ascii()).to_ascii_lowercase())
+            })
     }
 
     /// The media types `SecResponseBodyMimeType` set, `None` when none did.

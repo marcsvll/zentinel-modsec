@@ -1779,6 +1779,7 @@ mod tests {
             "TEXT/HTML; charset=UTF-8",
             "text/plain ;x=y",
             "text/xml",
+            "application/json, text/html",
         ] {
             let tx = respond(Arc::clone(&ruleset), Some(ct), "the secret");
             assert!(tx.has_intervention(), "{ct} is listed");
