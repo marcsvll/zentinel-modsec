@@ -43,11 +43,8 @@ fn unicode_line_terminators_end_a_comment() {
 
 #[test]
 fn unicode_line_terminators_end_a_rule_id_list() {
-    // A SecRule: this engine's SecRuleRemoveById does not remove a SecAction yet
-    // (upstream's test removes FIRST itself).
-    const FIRST_RULE: &str = r#"SecRule REQUEST_URI "@rx /" "id:701,phase:1,pass""#;
     for terminator in ["\u{85}", "\u{2028}", "\u{2029}"] {
-        let rules = format!("{FIRST_RULE}\nSecRuleRemoveById 701{terminator}{LAST}");
+        let rules = format!("{FIRST}\nSecRuleRemoveById 701{terminator}{LAST}");
         assert_eq!(matched_rules(&rules), ["702"], "{terminator:?}");
     }
 }
