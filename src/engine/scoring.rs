@@ -173,7 +173,7 @@ impl AnomalyScore {
 }
 
 /// A score read from TX: an integer, clamped to what a score can hold.
-fn score(values: Option<Vec<&[u8]>>) -> i32 {
+pub(crate) fn score(values: Option<Vec<&[u8]>>) -> i32 {
     let n = crate::variables::first_number(values);
     i32::try_from(n).unwrap_or(if n < 0 { i32::MIN } else { i32::MAX })
 }

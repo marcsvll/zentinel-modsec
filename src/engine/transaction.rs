@@ -11,7 +11,7 @@ use super::phase::Phase;
 use super::phase_cache::{PhaseCache, Resolved, ValueAt};
 use super::profile::{nanos, Profile, RuleProfile};
 use super::ruleset::{CompiledRule, CompiledRuleset, RuleEngineMode};
-use super::scoring::AnomalyScore;
+use super::scoring::{score, ANOMALY_SCORE};
 use crate::actions::{
     execute_actions, ActionResult, DisruptiveOutcome, FlowOutcome, SetVarOp, SetVarOperation,
 };
@@ -56,8 +56,6 @@ pub struct Transaction {
     phase: Phase,
     /// Intervention (if any).
     intervention: Option<Intervention>,
-    /// Anomaly score tracker.
-    anomaly_score: AnomalyScore,
     /// Default block status.
     default_status: u16,
     /// Matched rules.
@@ -179,7 +177,6 @@ impl Transaction {
             tx: TxCollection::new(),
             phase: Phase::RequestHeaders,
             intervention: None,
-            anomaly_score: AnomalyScore::new(),
             default_status,
             matched_rules: Vec::new(),
             allowed: false,
@@ -493,9 +490,10 @@ impl Transaction {
         &self.matched_rules
     }
 
-    /// Get the anomaly score.
+    /// Get the anomaly score: the value of `TX:anomaly_score`, or 0 when no
+    /// rule has set it.
     pub fn anomaly_score(&self) -> i32 {
-        self.anomaly_score.inbound
+        score(self.tx.get(ANOMALY_SCORE))
     }
 
     /// Get the TX collection.
@@ -891,9 +889,6 @@ impl Transaction {
 
             idx += 1;
         }
-
-        // Sync anomaly score to TX
-        self.anomaly_score.sync_to_tx(&mut self.tx);
 
         Ok(())
     }
@@ -1309,11 +1304,6 @@ impl Transaction {
             SetVarOperation::Decrement(delta) => self.tx.decrement(&name, *delta),
             SetVarOperation::Delete => self.tx.delete(&name),
         }
-
-        // Sync anomaly score from TX if relevant
-        if name == b"anomaly_score" {
-            self.anomaly_score.sync_from_tx(&self.tx);
-        }
     }
 }
 
@@ -1349,7 +1339,7 @@ impl std::fmt::Debug for Transaction {
         f.debug_struct("Transaction")
             .field("phase", &self.phase)
             .field("has_intervention", &self.intervention.is_some())
-            .field("anomaly_score", &self.anomaly_score.inbound)
+            .field("anomaly_score", &self.anomaly_score())
             .field("matched_rules", &self.matched_rules)
             .finish()
     }
