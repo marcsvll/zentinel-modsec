@@ -5,7 +5,7 @@ use crate::operators::{compile_operator, Operator};
 use crate::parser::{
     Action, DataAction, Directive, FlowAction, MetadataAction, OperatorName, OperatorSpec, Parser,
     RuleEngineMode as ParserRuleEngineMode, RuleIdSelector, Selection, UpdateTargetById,
-    VariableName, VariableSpec, XmlTarget,
+    UpdateTargetByMetadata, VariableName, VariableSpec, XmlTarget,
 };
 use crate::prefilter::Need;
 use crate::transformations::{TransformationPipeline, UnicodeMap};
@@ -294,7 +294,7 @@ impl CompiledRuleset {
         // never fired -- is the failure this reporting exists to prevent.
         report_unsupported_controls(&directives);
 
-        // Static removals and SecRuleUpdateTargetById are applied against the
+        // Static removals and target updates are applied against the
         // whole ruleset, wherever they are declared (like ModSecurity, which
         // consults them when a rule is evaluated). Removals are resolved up
         // front so removed rules are never compiled; target updates are
@@ -320,7 +320,7 @@ impl CompiledRuleset {
                 unicode_map = Some(Arc::new(map));
             }
         }
-        let mut target_updates: Vec<UpdateTargetById> = Vec::new();
+        let mut target_updates: Vec<TargetUpdate> = Vec::new();
 
         for (directive, excluded) in directives.into_iter().zip(excluded) {
             if excluded {
@@ -456,7 +456,12 @@ impl CompiledRuleset {
                     // Applied after every rule is compiled: the directive may
                     // appear before or after the rule it targets, and CRS
                     // exclusion files are conventionally included last.
-                    target_updates.push(update.clone());
+                    target_updates.push(TargetUpdate::Id(update));
+                }
+                Directive::SecRuleUpdateTargetByTag(update) => {
+                    // Kept in one list with the updates by ID, in the order
+                    // they were written.
+                    target_updates.push(TargetUpdate::Tag(update));
                 }
                 Directive::SecMarker(marker) => {
                     ruleset.rules.add_marker(marker.name);
@@ -608,7 +613,8 @@ fn excluded_rules(directives: &[Directive]) -> Vec<bool> {
     excluded
 }
 
-/// Apply `SecRuleUpdateTargetById` directives to the compiled rules.
+/// Apply `SecRuleUpdateTargetById` and `SecRuleUpdateTargetByTag` directives
+/// to the compiled rules.
 ///
 /// ModSecurity semantics, as CRS exclusion files rely on them:
 ///
@@ -620,35 +626,72 @@ fn excluded_rules(directives: &[Directive]) -> Vec<bool> {
 /// - `SecRuleUpdateTargetById 942100 "ARGS:foo" "ARGS:bar"` replaces the
 ///   `ARGS:bar` target with `ARGS:foo`.
 ///
-/// The update applies to the rule carrying the ID. For a chained rule that is
-/// the chain starter, matching ModSecurity, which identifies a chain by the
-/// starter's ID.
-fn apply_target_updates(ruleset: &mut CompiledRuleset, updates: &[UpdateTargetById]) {
+/// The update applies to the rule carrying the ID or the tag. For a chained
+/// rule that is the chain starter, matching ModSecurity, which identifies a
+/// chain by the starter's ID.
+fn apply_target_updates(ruleset: &mut CompiledRuleset, updates: &[TargetUpdate]) {
     if updates.is_empty() {
         return;
     }
     for rules in ruleset.rules.by_phase.values_mut() {
         for rule in rules.iter_mut() {
-            let Some(numeric) = rule.id.as_ref().and_then(|s| s.parse::<u64>().ok()) else {
-                continue;
-            };
             for update in updates {
-                if !update.ids.iter().any(|selector| selector.matches(numeric)) {
+                if !update.selects(rule) {
                     continue;
                 }
-                if let Some(replaced) = &update.replaced {
+                if let TargetUpdate::Id(UpdateTargetById {
+                    replaced: Some(replaced),
+                    ..
+                }) = update
+                {
                     rule.variables
                         .retain(|var| !variable_matches_target(var, replaced));
                 }
-                for exclusion in &update.exclusions {
+                for exclusion in update.exclusions() {
                     for var in rule.variables.iter_mut() {
                         if !var.exclusions.iter().any(|e| e == exclusion) {
                             var.exclusions.push(exclusion.clone());
                         }
                     }
                 }
-                rule.variables.extend(update.additions.iter().cloned());
+                rule.variables.extend(update.additions().iter().cloned());
             }
+        }
+    }
+}
+
+/// A `SecRuleUpdateTargetById` or `SecRuleUpdateTargetByTag` directive.
+enum TargetUpdate {
+    Id(UpdateTargetById),
+    Tag(UpdateTargetByMetadata),
+}
+
+impl TargetUpdate {
+    fn additions(&self) -> &[VariableSpec] {
+        match self {
+            Self::Id(update) => &update.additions,
+            Self::Tag(update) => &update.additions,
+        }
+    }
+
+    fn exclusions(&self) -> &[String] {
+        match self {
+            Self::Id(update) => &update.exclusions,
+            Self::Tag(update) => &update.exclusions,
+        }
+    }
+
+    /// Whether the directive names `rule`: by its ID, or by one of its tags,
+    /// compared exactly as `RuleWithActions::containsTag` compares them
+    /// (`src/rule_with_actions.cc`).
+    fn selects(&self, rule: &CompiledRule) -> bool {
+        match self {
+            Self::Id(update) => rule
+                .id
+                .as_ref()
+                .and_then(|id| id.parse::<u64>().ok())
+                .is_some_and(|id| update.ids.iter().any(|selector| selector.matches(id))),
+            Self::Tag(update) => rule.tags.contains(&update.value),
         }
     }
 }

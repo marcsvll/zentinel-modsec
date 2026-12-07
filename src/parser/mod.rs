@@ -30,6 +30,7 @@ pub use action::{
 };
 pub use directive::{
     Directive, RuleEngineMode, RuleIdSelector, SecAction, SecMarker, SecRule, UpdateTargetById,
+    UpdateTargetByMetadata,
 };
 pub use lexer::{Lexer, Token, TokenKind};
 pub use operator::{OperatorName, OperatorSpec};
@@ -179,6 +180,12 @@ impl Parser {
                 })
             }
             "secruleupdatetargetbyid" => self.parse_secruleupdatetargetbyid(lexer),
+            "secruleupdatetargetbytag" => Ok(self
+                .parse_update_target_by_metadata(lexer, "SecRuleUpdateTargetByTag")?
+                .map_or_else(
+                    || Directive::Unknown(name.to_string()),
+                    Directive::SecRuleUpdateTargetByTag,
+                )),
             "secrequestbodyaccess" => self.parse_boolean_directive(lexer, "SecRequestBodyAccess"),
             "secresponsebodyaccess" => self.parse_boolean_directive(lexer, "SecResponseBodyAccess"),
             "secresponsebodymimetype" => self.parse_secresponsebodymimetype(lexer),
@@ -330,14 +337,7 @@ impl Parser {
         let ids_str = self.expect_argument(lexer, "SecRuleUpdateTargetById id")?;
         let ids = self.parse_id_selectors(&ids_str, "SecRuleUpdateTargetById")?;
 
-        let targets_str = self.expect_argument(lexer, "SecRuleUpdateTargetById targets")?;
-        let (additions, exclusions) = variable::parse_update_targets(&targets_str)?;
-        if additions.is_empty() && exclusions.is_empty() {
-            return Err(Error::parse(
-                "SecRuleUpdateTargetById requires at least one target",
-                self.location.to_string(),
-            ));
-        }
+        let (additions, exclusions) = self.parse_target_list(lexer, "SecRuleUpdateTargetById")?;
 
         let replaced = if self.peek_more_arguments(lexer) {
             Some(self.expect_argument(lexer, "SecRuleUpdateTargetById replaced target")?)
@@ -352,6 +352,64 @@ impl Parser {
             replaced,
             location: self.location.clone(),
         }))
+    }
+
+    /// Parse a SecRuleUpdateTargetByTag directive.
+    ///
+    /// Syntax: `SecRuleUpdateTargetByTag TAG TARGET1[|TARGET2|...]`, with the
+    /// targets of `SecRuleUpdateTargetById`. ModSecurity v3 has no replaced
+    /// target here (`seclang-parser.yy`), so a directive naming one is
+    /// reported and skipped (`None`) rather than half applied.
+    fn parse_update_target_by_metadata(
+        &mut self,
+        lexer: &mut Lexer,
+        directive: &str,
+    ) -> Result<Option<UpdateTargetByMetadata>> {
+        let value = self.expect_argument(lexer, &format!("{directive} selector"))?;
+        if value.is_empty() {
+            return Err(Error::parse(
+                format!("{directive} requires a value"),
+                self.location.to_string(),
+            ));
+        }
+        let (additions, exclusions) = self.parse_target_list(lexer, directive)?;
+        if self.peek_more_arguments(lexer) {
+            let replaced = self.expect_argument(lexer, &format!("{directive} argument"))?;
+            tracing::warn!(
+                directive,
+                selector = %value,
+                replaced = %replaced,
+                location = %self.location,
+                "ModSecurity v3 takes one list of targets here and no target to \
+                 replace; the directive was skipped"
+            );
+            self.skip_to_end_of_line(lexer);
+            return Ok(None);
+        }
+        Ok(Some(UpdateTargetByMetadata {
+            value,
+            additions,
+            exclusions,
+            location: self.location.clone(),
+        }))
+    }
+
+    /// Parse the target list of a target update directive: additions, and
+    /// exclusions written with `!`. At least one target is required.
+    fn parse_target_list(
+        &mut self,
+        lexer: &mut Lexer,
+        directive: &str,
+    ) -> Result<(Vec<VariableSpec>, Vec<String>)> {
+        let targets_str = self.expect_argument(lexer, &format!("{directive} targets"))?;
+        let (additions, exclusions) = variable::parse_update_targets(&targets_str)?;
+        if additions.is_empty() && exclusions.is_empty() {
+            return Err(Error::parse(
+                format!("{directive} requires at least one target"),
+                self.location.to_string(),
+            ));
+        }
+        Ok((additions, exclusions))
     }
 
     /// Parse a whitespace-separated list of rule IDs and inclusive ID ranges
