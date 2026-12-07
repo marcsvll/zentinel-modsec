@@ -1,9 +1,10 @@
 # The detectors against the C libinjection
 
 Development only. `@detectSQLi` and `@detectXSS` call `libinjectionrs`, a Rust
-translation of libinjection. This directory links the C library the translation was
-made from and compares the two, value by value: the SQL-injection verdict, the
-fingerprint and the XSS verdict. The engine itself has no C and no `unsafe`; this crate
+translation of libinjection. This directory links the C library the translation
+follows, libinjection 4.0.3 (it was made from `85e252a` and ported forward), and
+compares the two, value by value: the SQL-injection verdict, the fingerprint and the
+XSS verdict. The engine itself has no C and no `unsafe`; this crate
 is not a dependency of anything.
 
 ```
@@ -38,8 +39,26 @@ builds since 0.10.0:
 | Three-word keywords | 2,152 | `1 IN BOOLEAN MODE) AND 1` | The keyword table has entries such as `IN BOOLEAN`, `LOCK IN`, `CREATE OR`, typed as plain words, so that `IN BOOLEAN MODE`, `LOCK IN SHARE MODE`, `CREATE OR REPLACE` can be assembled word by word. C merges two words when the pair is in the table; the translation merged only when the pair's type was not "plain word", so those keywords never formed. |
 | `INTO` compared with its case | 8 | `1 into outfile 'a'` | A two-token fingerprint is let through unless it is `INTO OUTFILE` or `INTO DUMPFILE`. C compares `INTO` without case; the translation used `starts_with(b"INTO")`. |
 
-With the fork, 14 of the 531,480 values disagree, all for the first cause below, and
-none of them passes the CRS.
+With the fork, 14 of the 531,480 values disagreed, all for C's comparison of
+event-handler names as a prefix, and none of them passed the CRS.
+
+### Libinjection 4.0.3
+
+The comparison moved from `85e252a` to libinjection 4.0.3 with `libinjectionrs` 0.4.0
+(engine 0.17.0), which ports what changed a verdict in C in between:
+
+| Ported | Smallest case | What changed |
+|---|---|---|
+| A URL scheme split by TAB, LF or CR (4.0.3, GHSA-r97g-xfh2-h3jj; port 0.3.0) | `<a href="ja&#9;vascript:x">` | Browsers strip TAB, LF and CR anywhere in a URL; C skipped LF alone when comparing the scheme. |
+| `1.e` is no token (4.0.0) | `1' or 1.e(1)--` | MySQL ignores a number with an `e` and no exponent; it was a bareword, which hid the injection. |
+| `LIKE` after an operand is the operator (4.0.1, #94) | `1 LIKE (SELECT 1)` | Fingerprints only. |
+| MySQL charset introducers (4.0.2, #101) | `' or _gb18030'1'='1` | `_utf8mb4`, `_gb18030` and six more are SQL types. |
+| A 0xFF byte is not the end of the input (4.0.1, #93) | `<a \xff onerror=alert(1)>` | C read it as the end where char is signed, and the translation copied that. |
+| Event-handler names (2025 lists) and C's bounded prefix comparison | `<img onerrorx=a>` | 432 names; an event name that starts the attribute's counts, compared over the shorter length, which ends C's over-read. |
+
+On 531,945 values (the C library's samples, now 4.0.3's, the CRS 4.30 regression tests
+and GoTestWAF 0.5.10's cases) no value disagrees but for the causes below, and the
+C library reports none that the engine does not.
 
 ## Known causes that stay
 
@@ -49,8 +68,6 @@ not seen.
 
 | Cause | Which side | Smallest case | What happens |
 |---|---|---|---|
-| Event handler names compared as a prefix | C, with a memory error | `<img onerrorx=a>` | C compares an attribute with each `on…` handler name over the length of the handler name, so `onerrorx` and `onerror%09` count as `onerror`, and a short attribute at the end of the input is **read past its end** (heap over-read in `is_black_attr`, seen under AddressSanitizer; `src/lib.rs` pads the input for that reason). Upstream's main branch has since bounded that comparison; the commit compared here predates it. The engine compares the whole name. |
-| A URL scheme split by TAB, LF or CR | the engine reports more | `<a href="ja&#9;vascript:x">` | GHSA-r97g-xfh2-h3jj: browsers strip TAB, LF and CR anywhere in a URL, so the scheme is still `javascript:`. libinjection 4.0.3 skips them and decodes `&Tab;` and `&NewLine;` when it compares the scheme; libinjectionrs 0.3.0 ports that. The C compared here predates 4.0.3, which skips LF alone. Goes away when the comparison moves to 4.0.3. |
 | `sp_password` compared without its case | differs; the engine reports more | `sP_password#` | A fingerprint that ends in a comment is SQL injection when the input contains `sp_password`. C looks for it in lower case only; the engine ignores case. Seen under fuzz only. |
 | A NUL inside the value | not analysed | `$\0+@` | Disagreements in values with a NUL are not broken down. The CRS applies `t:removeNulls` before both operators (941100, 941101, 942100, 942101), so no such value reaches them through it. Seen under fuzz only. |
 

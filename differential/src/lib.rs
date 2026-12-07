@@ -1,6 +1,6 @@
 //! The two detectors side by side: the engine's `@detectSQLi` and `@detectXSS`
-//! (the `libinjectionrs` port) and the C libinjection the port was translated
-//! from. Development only; see `README.md`.
+//! (the `libinjectionrs` port) and the C libinjection the port follows, 4.0.3.
+//! Development only; see `README.md`.
 
 use std::ffi::{c_char, c_int};
 
@@ -20,12 +20,12 @@ pub struct Verdict {
     pub xss: bool,
 }
 
-/// Zero bytes kept after the value handed to the C library. Its XSS check
-/// compares an attribute name with each event-handler name over the length of
-/// the handler name, so a short attribute at the end of the input is read past
+/// Zero bytes kept after the value handed to the C library. Before 4.0.0 its XSS
+/// check compared an attribute name with each event-handler name over the length
+/// of the handler name and read a short attribute at the end of the input past
 /// its end (`is_black_attr`, found by the fuzz target here under
-/// AddressSanitizer). The padding makes that read land on zeros, the same
-/// every time.
+/// AddressSanitizer); 4.0.3 compares over the shorter length. The padding stays,
+/// so that a read past the end would land on zeros, the same every time.
 const PADDING: usize = 64;
 
 /// The C library's verdict.
@@ -40,11 +40,11 @@ pub fn c(value: &str) -> Verdict {
     // outlives the call and is only read, and which holds PADDING readable
     // bytes past the length; `fingerprint` is writable and larger than the
     // library ever writes.
-    let is_sqli =
-        unsafe { libinjection_sqli(input.as_ptr().cast(), value.len(), fingerprint.as_mut_ptr()) }
-            != 0;
+    let is_sqli = verdict(unsafe {
+        libinjection_sqli(input.as_ptr().cast(), value.len(), fingerprint.as_mut_ptr())
+    });
     // SAFETY: as above; the call only reads `input`.
-    let xss = unsafe { libinjection_xss(input.as_ptr().cast(), value.len()) } != 0;
+    let xss = verdict(unsafe { libinjection_xss(input.as_ptr().cast(), value.len()) });
     let sqli = is_sqli.then(|| {
         fingerprint
             .iter()
@@ -53,6 +53,16 @@ pub fn c(value: &str) -> Verdict {
             .collect()
     });
     Verdict { sqli, xss }
+}
+
+/// `injection_result_t`: 1 is an injection, 0 is not; -1, an error, needs a null
+/// input or state, which these calls never pass.
+fn verdict(result: c_int) -> bool {
+    match result {
+        1 => true,
+        0 => false,
+        other => panic!("libinjection returned {other}"),
+    }
 }
 
 /// The engine's verdict, through the operators the rules call.
@@ -77,26 +87,6 @@ pub fn known_cause(value: &str, ours: &Verdict, theirs: &Verdict) -> Option<&'st
             .any(|(at, word)| value[at..at + word.len()] != *word);
         if sp_password_not_lower {
             return Some("sp_password compared without its case");
-        }
-    } else if ours.xss && !theirs.xss {
-        // libinjectionrs 0.3.0 skips TAB, LF and CR in a URL scheme and decodes &Tab; and
-        // &NewLine; there, as C does since 4.0.3 (GHSA-r97g-xfh2-h3jj); the C compared here
-        // predates it.
-        if value.contains(['\t', '\r'])
-            || value.contains("&Tab;")
-            || value.contains("&NewLine;")
-            || value.contains("&#")
-        {
-            return Some("a URL scheme split by TAB, LF or CR");
-        }
-    } else if theirs.xss && !ours.xss {
-        // An attribute name that starts with "on" and is long enough for the
-        // C library's event-handler check, which compares a prefix.
-        let on_attribute = value
-            .split(|c: char| c.is_ascii_whitespace() || "\u{b}<>/='\"`".contains(c))
-            .any(|name| name.len() >= 5 && name.as_bytes()[..2].eq_ignore_ascii_case(b"on"));
-        if on_attribute {
-            return Some("event handler names compared as a prefix");
         }
     }
     // Last, so that it takes only what nothing above explains.

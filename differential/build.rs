@@ -15,6 +15,9 @@ fn main() {
         dir.display()
     );
     println!("cargo:rerun-if-changed={}", src.display());
+    // fetch.sh writes .commit last. The sources keep the release's own times, which can
+    // be older than the last build: without this, another version would not be rebuilt.
+    println!("cargo:rerun-if-changed={}", dir.join(".commit").display());
     cc::Build::new()
         .file(src.join("libinjection_sqli.c"))
         .file(src.join("libinjection_xss.c"))

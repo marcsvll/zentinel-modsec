@@ -130,3 +130,21 @@ fn a_url_scheme_split_by_tab_lf_or_cr_is_still_that_scheme() {
         assert!(!xss(value), "{value:?} was reported as XSS");
     }
 }
+
+#[test]
+fn what_libinjection_4_0_3_reports_and_the_old_translation_did_not() {
+    // libinjectionrs 0.4.0 follows libinjection 4.0.3; each value was let through before.
+    for value in ["1' or 1.e(1)--", "' or _gb18030'1'='1"] {
+        assert!(sqli(value), "{value:?} was not reported");
+    }
+    let result = DetectSqliOperator.execute(b"1' or 1.e(1)--");
+    assert_eq!(result.matched_value.as_deref(), Some(&b"s&(1)"[..]));
+    for value in ["<div onbeforematch=alert(1)>", "<img onerrorx=alert(1)>"] {
+        assert!(xss(value), "{value:?} was not reported");
+    }
+    assert!(
+        DetectXssOperator
+            .execute(b"<a \xff onerror=alert(1)>")
+            .matched
+    );
+}
