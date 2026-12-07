@@ -62,6 +62,10 @@ pub enum CtlDirective {
     /// `ctl:ruleCountByTag=TAG` (neblina extension): count mode for every rule
     /// carrying the tag.
     RuleCountByTag(String),
+    /// `ctl:ruleRemoveByTag=TAG`: every rule carrying the tag, compared
+    /// exactly, is skipped for the rest of the transaction (CRS's sampling
+    /// mode, 901450, removes its rules this way).
+    RuleRemoveByTag(String),
     /// `ctl:ruleRemoveTargetById=ID;TARGET`
     RuleRemoveTargetById {
         /// ID of the rule the exclusion applies to.
@@ -129,6 +133,9 @@ impl CtlDirective {
             },
 
             "rulecountbytag" if !value.is_empty() => CtlDirective::RuleCountByTag(value.to_string()),
+            "ruleremovebytag" if !value.is_empty() => {
+                CtlDirective::RuleRemoveByTag(value.to_string())
+            }
 
             "ruleremovebyid" => match parse_id_ranges(value) {
                 Some(ranges) if !ranges.is_empty() => CtlDirective::RuleRemoveById(ranges),
@@ -247,6 +254,8 @@ fn parse_id_ranges(value: &str) -> Option<Vec<RuleIdRange>> {
 pub struct TransactionControls {
     engine_mode: Option<RuleEngineMode>,
     removed_rules: Vec<RuleIdRange>,
+    /// Tags whose rules `ctl:ruleRemoveByTag` removed.
+    removed_tags: Vec<String>,
     /// Rules in count mode (`ctl:ruleCountById`), by id range and by tag.
     counted_rules: Vec<RuleIdRange>,
     counted_tags: Vec<String>,
@@ -281,6 +290,7 @@ impl TransactionControls {
             CtlDirective::RuleRemoveById(mut ranges) => self.removed_rules.append(&mut ranges),
             CtlDirective::RuleCountById(mut ranges) => self.counted_rules.append(&mut ranges),
             CtlDirective::RuleCountByTag(tag) => self.counted_tags.push(tag),
+            CtlDirective::RuleRemoveByTag(tag) => self.removed_tags.push(tag),
             CtlDirective::RuleRemoveTargetById { rule_id, target } => {
                 // Parse with the same parser used for rule variables so
                 // collection names round-trip: SecLang writes REQUEST_HEADERS
@@ -346,13 +356,12 @@ impl TransactionControls {
         self.engine_mode.unwrap_or(ruleset_mode)
     }
 
-    /// Whether `ctl:ruleRemoveById` has excluded this rule.
-    pub fn is_rule_removed(&self, rule_id: Option<&str>) -> bool {
-        let Some(id) = rule_id else {
-            // A rule with no ID cannot be named by ruleRemoveById.
-            return false;
-        };
-        self.removed_rules.iter().any(|r| r.contains(id))
+    /// Whether `ctl:ruleRemoveById` or `ctl:ruleRemoveByTag` has excluded
+    /// this rule, `tags` being its own (a chain's are its starter's).
+    pub fn is_rule_removed(&self, rule_id: Option<&str>, tags: &[String]) -> bool {
+        // A rule with no ID cannot be named by ruleRemoveById.
+        let by_id = rule_id.is_some_and(|id| self.removed_rules.iter().any(|r| r.contains(id)));
+        by_id || self.removed_tags.iter().any(|t| tags.contains(t))
     }
 
     /// Whether `ctl:ruleCountById` or `ctl:ruleCountByTag` put this rule in
@@ -665,13 +674,13 @@ mod tests {
         let mut controls = TransactionControls::default();
         controls.apply(CtlDirective::parse(&ctl("ruleRemoveById", "942100-942999")));
 
-        assert!(controls.is_rule_removed(Some("942100")));
-        assert!(controls.is_rule_removed(Some("942500")));
-        assert!(controls.is_rule_removed(Some("942999")));
-        assert!(!controls.is_rule_removed(Some("943000")));
+        assert!(controls.is_rule_removed(Some("942100"), &[]));
+        assert!(controls.is_rule_removed(Some("942500"), &[]));
+        assert!(controls.is_rule_removed(Some("942999"), &[]));
+        assert!(!controls.is_rule_removed(Some("943000"), &[]));
         // String comparison would place "9421000" inside the range.
-        assert!(!controls.is_rule_removed(Some("9421000")));
-        assert!(!controls.is_rule_removed(None));
+        assert!(!controls.is_rule_removed(Some("9421000"), &[]));
+        assert!(!controls.is_rule_removed(None, &[]));
     }
 
     #[test]
@@ -679,8 +688,8 @@ mod tests {
         let mut controls = TransactionControls::default();
         controls.apply(CtlDirective::parse(&ctl("ruleRemoveById", "1")));
         controls.apply(CtlDirective::parse(&ctl("ruleRemoveById", "2")));
-        assert!(controls.is_rule_removed(Some("1")));
-        assert!(controls.is_rule_removed(Some("2")));
+        assert!(controls.is_rule_removed(Some("1"), &[]));
+        assert!(controls.is_rule_removed(Some("2"), &[]));
 
         controls.apply(CtlDirective::parse(&ctl("ruleEngine", "Off")));
         controls.apply(CtlDirective::parse(&ctl("ruleEngine", "DetectionOnly")));

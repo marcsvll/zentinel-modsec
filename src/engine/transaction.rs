@@ -605,10 +605,14 @@ impl Transaction {
 
             let rule = &rules[idx];
 
-            // ctl:ruleRemoveById excluded this rule for this transaction. Skip
-            // it as though it were not in the ruleset -- including its chain
-            // links, which cannot fire without their starter.
-            if self.controls.is_rule_removed(rule.id.as_deref()) {
+            // ctl:ruleRemoveById or ctl:ruleRemoveByTag excluded this rule for
+            // this transaction. Skip it as though it were not in the ruleset --
+            // including its chain links, which cannot fire without their
+            // starter.
+            if self
+                .controls
+                .is_rule_removed(rule.id.as_deref(), &rule.tags)
+            {
                 if rule.is_chain {
                     chain_state.reset();
                     pending_chain_actions = None;

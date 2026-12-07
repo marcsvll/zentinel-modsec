@@ -368,14 +368,7 @@ impl CompiledRuleset {
                     let (operator, operator_negated) =
                         compile_operator_reporting(&rule.operator, &id)?;
 
-                    let tags: Vec<String> = rule
-                        .actions
-                        .iter()
-                        .filter_map(|a| match a {
-                            Action::Metadata(MetadataAction::Tag(t)) => Some(t.clone()),
-                            _ => None,
-                        })
-                        .collect();
+                    let tags = own_tags(&rule.actions);
                     let compiled = CompiledRule {
                         id,
                         phase,
@@ -445,6 +438,9 @@ impl CompiledRuleset {
                         argument: String::new(),
                     };
                     let operator = compile_operator(&operator_spec)?;
+                    // `ctl:ruleRemoveByTag` and `ctl:ruleCountByTag` name a
+                    // SecAction by its tags too.
+                    let tags = own_tags(&sec_action.actions);
 
                     let compiled = CompiledRule {
                         id,
@@ -462,8 +458,8 @@ impl CompiledRuleset {
                         }),
                         full_match_setvars: Vec::new(),
                         actions: sec_action.actions,
-                        tags: Vec::new(),
-                        tag_bloom: 0,
+                        tag_bloom: super::control::tag_bloom(tags.iter().map(String::as_str)),
+                        tags,
                         variable_keys: Vec::new(),
                         is_chain: false,
                         chain_next: None,
@@ -1256,6 +1252,17 @@ fn extract_id(actions: &[Action]) -> Option<String> {
         }
     }
     None
+}
+
+/// The `tag:` values of a rule's actions, in order.
+fn own_tags(actions: &[Action]) -> Vec<String> {
+    actions
+        .iter()
+        .filter_map(|a| match a {
+            Action::Metadata(MetadataAction::Tag(t)) => Some(t.clone()),
+            _ => None,
+        })
+        .collect()
 }
 
 fn has_action(actions: &[Action], is: impl Fn(&Action) -> bool) -> bool {
