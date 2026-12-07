@@ -20,7 +20,8 @@ cargo +nightly fuzz run differential -- -max_total_time=600 -max_len=128
 is not. It needs a C compiler.
 
 The test fails on a disagreement that has none of the causes below; the fuzz target
-crashes on one. With `DIFFERENTIAL_COLLECT=<dir>` the fuzz target writes disagreements
+crashes on one. The fuzz target compares the bytes as they are, so values that are not
+UTF-8 (a 0xFF byte) are compared too; the corpora are text. With `DIFFERENTIAL_COLLECT=<dir>` the fuzz target writes disagreements
 to files and goes on, and `DIFFERENTIAL_RAW_DIRS=<dir> cargo test` lists them by kind.
 
 ## What it found, and what is left
@@ -60,6 +61,18 @@ On 531,945 values (the C library's samples, now 4.0.3's, the CRS 4.30 regression
 and GoTestWAF 0.5.10's cases) no value disagrees but for the causes below, and the
 C library reports none that the engine does not.
 
+What following 4.0.3 changes against the port before it (C `85e252a` plus the advisory's
+fix), on the same values: SQL injection reported for 301 more and 68 fewer, XSS for 185
+more and none fewer, 3 fingerprints different. The 68 are browser-test XSS payloads still
+percent-encoded (`%3Cscript%3E...`) that the old tokenizer happened to read as SQL; their
+decoded forms, which is what the CRS hands the operator after `t:urlDecodeUni`, are values
+of their own here. `1.e` being no token also lets through inputs that only read as SQL
+with it: `1'||1.e#` and `x' or 1.eunion select 1--` (a syntax error in MySQL, which
+ignores `1.e`) are no longer reported by `@detectSQLi`, and the CRS blocks them at
+paranoia 2, not 1; `-1 union select 1.e,2--`, a valid UNION where `1.e` reads as `1.`
+with an alias (PostgreSQL up to 14), is still blocked at paranoia 1 (942190, 942360,
+942560).
+
 ## Known causes that stay
 
 `src/lib.rs` (`known_cause`) recognizes each by what triggers it, which is broader
@@ -68,8 +81,8 @@ not seen.
 
 | Cause | Which side | Smallest case | What happens |
 |---|---|---|---|
-| `sp_password` compared without its case | differs; the engine reports more | `sP_password#` | A fingerprint that ends in a comment is SQL injection when the input contains `sp_password`. C looks for it in lower case only; the engine ignores case. Seen under fuzz only. |
-| A NUL inside the value | not analysed | `$\0+@` | Disagreements in values with a NUL are not broken down. The CRS applies `t:removeNulls` before both operators (941100, 941101, 942100, 942101), so no such value reaches them through it. Seen under fuzz only. |
+| `sp_password` compared without its case | the engine reports SQL injection, C does not or with another fingerprint | `sP_password#` | A fingerprint that ends in a comment is SQL injection when the input contains `sp_password`. C looks for it in lower case only; the engine ignores case. Where C does not find it, it goes on to the next quote context and may report another fingerprint (`sp_passworDb#'/*`: the engine `nc`, C `sc`). Seen under fuzz only. |
+| A NUL inside the value | not analysed | `$\0+@` | A disagreement in a value with a NUL counts as this cause only when the two agree on the value without its NULs. The CRS applies `t:removeNulls` before both operators (941100, 941101, 942100, 942101), so that is the value that reaches them. Seen under fuzz only. |
 
 After these causes, fuzz runs of about 2 million inputs each found no other
 disagreement. That is not exhaustive.

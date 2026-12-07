@@ -28,10 +28,11 @@ pub struct Verdict {
 /// so that a read past the end would land on zeros, the same every time.
 const PADDING: usize = 64;
 
-/// The C library's verdict.
-pub fn c(value: &str) -> Verdict {
+/// The C library's verdict on a value's bytes.
+pub fn c(value: impl AsRef<[u8]>) -> Verdict {
+    let value = value.as_ref();
     let mut input = Vec::with_capacity(value.len() + PADDING);
-    input.extend_from_slice(value.as_bytes());
+    input.extend_from_slice(value);
     input.resize(value.len() + PADDING, 0);
     // libinjection writes at most 8 bytes, NUL included; the buffer is larger
     // and zeroed.
@@ -65,30 +66,47 @@ fn verdict(result: c_int) -> bool {
     }
 }
 
-/// The engine's verdict, through the operators the rules call.
-pub fn engine(value: &str) -> Verdict {
-    let sqli = DetectSqliOperator.execute(value.as_bytes());
+/// The engine's verdict on a value's bytes, through the operators the rules call.
+pub fn engine(value: impl AsRef<[u8]>) -> Verdict {
+    let value = value.as_ref();
+    let sqli = DetectSqliOperator.execute(value);
     Verdict {
         sqli: sqli
             .matched
             .then(|| String::from_utf8_lossy(&sqli.matched_value.unwrap_or_default()).into_owned()),
-        xss: DetectXssOperator.execute(value.as_bytes()).matched,
+        xss: DetectXssOperator.execute(value).matched,
     }
 }
 
 /// A disagreement that is understood: the name of its cause in `README.md`,
-/// when the value has what triggers one. A disagreement with no cause is a
+/// when the value has what triggers it. A disagreement with no cause is a
 /// finding.
-pub fn known_cause(value: &str, ours: &Verdict, theirs: &Verdict) -> Option<&'static str> {
-    if ours.sqli != theirs.sqli {
-        let lower = value.to_ascii_lowercase();
-        let sp_password_not_lower = lower
-            .match_indices("sp_password")
-            .any(|(at, word)| value[at..at + word.len()] != *word);
+pub fn known_cause(
+    value: impl AsRef<[u8]>,
+    ours: &Verdict,
+    theirs: &Verdict,
+) -> Option<&'static str> {
+    let value = value.as_ref();
+    // The engine reports SQL injection where C does not, or with another
+    // fingerprint (C, not finding sp_password, goes on to the next quote
+    // context), and the value spells sp_password in another case than C's
+    // lower one.
+    if ours.sqli.is_some() && ours.sqli != theirs.sqli {
+        let sp_password_not_lower = value
+            .windows(b"sp_password".len())
+            .any(|w| w.eq_ignore_ascii_case(b"sp_password") && w != b"sp_password");
         if sp_password_not_lower {
             return Some("sp_password compared without its case");
         }
     }
-    // Last, so that it takes only what nothing above explains.
-    value.contains('\0').then_some("a NUL inside the value")
+    // A NUL inside the value: understood only when the two agree on the value
+    // without its NULs, which is what reaches the operators after the CRS's
+    // t:removeNulls.
+    if value.contains(&0) {
+        let without: Vec<u8> = value.iter().copied().filter(|b| *b != 0).collect();
+        if engine(&without) == c(&without) {
+            return Some("a NUL inside the value");
+        }
+    }
+    None
 }
