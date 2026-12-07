@@ -78,6 +78,17 @@ pub fn known_cause(value: &str, ours: &Verdict, theirs: &Verdict) -> Option<&'st
         if sp_password_not_lower {
             return Some("sp_password compared without its case");
         }
+    } else if ours.xss && !theirs.xss {
+        // libinjectionrs 0.3.0 skips TAB, LF and CR in a URL scheme and decodes &Tab; and
+        // &NewLine; there, as C does since 4.0.3 (GHSA-r97g-xfh2-h3jj); the C compared here
+        // predates it.
+        if value.contains(['\t', '\r'])
+            || value.contains("&Tab;")
+            || value.contains("&NewLine;")
+            || value.contains("&#")
+        {
+            return Some("a URL scheme split by TAB, LF or CR");
+        }
     } else if theirs.xss && !ours.xss {
         // An attribute name that starts with "on" and is long enough for the
         // C library's event-handler check, which compares a prefix.

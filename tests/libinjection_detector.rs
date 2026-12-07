@@ -108,3 +108,25 @@ fn a_single_word_or_number_is_never_sql_injection() {
     assert!(sqli("1 union select 1"));
     assert!(sqli("1'or'1'='1"));
 }
+
+#[test]
+fn a_url_scheme_split_by_tab_lf_or_cr_is_still_that_scheme() {
+    // GHSA-r97g-xfh2-h3jj (libinjection 4.0.3, libinjectionrs 0.3.0): browsers strip
+    // TAB, LF and CR anywhere in a URL, so these run as javascript: in a browser.
+    for value in [
+        "<a href=\"ja&#9;vascript:alert(1)\">x</a>",
+        "<a href=\"ja&#13;vascript:alert(1)\">x</a>",
+        "<a href=\"ja&Tab;vascript:alert(1)\">x</a>",
+        "<a href=\"ja\tvascript:alert(1)\">x</a>",
+        "<a href=\"ja\rvascript:alert(1)\">x</a>",
+        "<form action=\"ja&NewLine;vascript:alert(1)\">",
+    ] {
+        assert!(xss(value), "{value:?} was not reported");
+    }
+    for value in [
+        "<a href=\"ja&tab;vascript:alert(1)\">x</a>",
+        "<a href=\"ht&Tab;tp://x\">x</a>",
+    ] {
+        assert!(!xss(value), "{value:?} was reported as XSS");
+    }
+}
