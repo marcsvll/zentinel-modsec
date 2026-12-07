@@ -38,24 +38,6 @@ op containsWord 13 no word boundary check
 
 # --- Differences in what an operator accepts ---------------------------------------------
 
-# Numeric operators: a value or argument that is not an integer does not match;
-# ModSecurity reads it as 0.
-op eq 0 not an integer: no match
-op eq 2 not an integer: no match
-op eq 5 not an integer: no match
-op ge 0 not an integer: no match
-op ge 2 not an integer: no match
-op ge 4 not an integer: no match
-op gt 2 not an integer: no match
-op gt 4 not an integer: no match
-op le 0 not an integer: no match
-op le 1 not an integer: no match
-op le 3 not an integer: no match
-op le 4 not an integer: no match
-op le 5 not an integer: no match
-op lt 1 not an integer: no match
-op lt 3 not an integer: no match
-op lt 5 not an integer: no match
 # An empty pattern, and a pattern with lookaround (PCRE), are load errors here (ADR-0006:
 # the regex crate is linear; such CRS rules go through the PCRE2 fallback of the IR path).
 op rx 1 empty pattern is a load error

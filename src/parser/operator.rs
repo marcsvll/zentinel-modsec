@@ -197,6 +197,13 @@ impl OperatorName {
                 | Self::GeoLookup
         )
     }
+
+    /// Whether the operator reads its argument as an integer (`@eq`, `@gt`,
+    /// `@lt`, `@ge`, `@le`), where an empty argument is 0.
+    #[inline]
+    pub fn reads_argument_as_integer(&self) -> bool {
+        matches!(self, Self::Eq | Self::Gt | Self::Lt | Self::Ge | Self::Le)
+    }
 }
 
 /// Parse an operator specification from a string.

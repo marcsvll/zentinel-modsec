@@ -2,7 +2,7 @@
 
 use crate::actions::{execute_actions, SetVarOp};
 use crate::error::Result;
-use crate::operators::{compile_operator, Operator};
+use crate::operators::{compile_operator, NoMatchOperator, Operator};
 use crate::parser::{
     Action, DataAction, Directive, DisruptiveAction, FlowAction, MetadataAction, OperatorName,
     OperatorSpec, Parser, RuleEngineMode as ParserRuleEngineMode, RuleIdSelector, Selection,
@@ -11,6 +11,7 @@ use crate::parser::{
 use crate::prefilter::Need;
 use crate::transformations::{TransformationPipeline, UnicodeMap};
 
+use super::operand_macro;
 use super::phase::Phase;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
@@ -30,6 +31,10 @@ pub struct CompiledRule {
     pub operator_spec: OperatorSpec,
     /// Whether operator is negated.
     pub operator_negated: bool,
+    /// Whether a numeric operator's argument holds a macro the engine cannot
+    /// resolve. `operator` then never matches and the argument is not
+    /// expanded. Decided at load time, so evaluation only tests this flag.
+    pub operand_unresolvable: bool,
     /// Transformation pipeline.
     pub transformations: TransformationPipeline,
     /// Actions to execute on match.
@@ -326,6 +331,7 @@ impl CompiledRuleset {
             }
         }
         let mut target_updates: Vec<TargetUpdate> = Vec::new();
+        let mut unresolvable_operands: BTreeMap<String, usize> = BTreeMap::new();
         // `SecRuleUpdateActionById` is applied once every rule is compiled,
         // as it may name a rule written after it. It needs the defaults each
         // rule inherited, so they are followed while compiling.
@@ -365,8 +371,17 @@ impl CompiledRuleset {
 
                     reject_macro_in_compiled_operand(&rule.operator, &id)?;
                     let operator_spec = rule.operator.clone();
-                    let (operator, operator_negated) =
-                        compile_operator_reporting(&rule.operator, &id)?;
+                    let operand_unresolvable =
+                        note_unresolvable_operand(&rule.operator, &mut unresolvable_operands);
+                    let (operator, operator_negated) = if operand_unresolvable {
+                        // Negation is kept: before numeric operators read an
+                        // empty argument as 0 this operand was never compared,
+                        // so `!@gt %{env.x}` matched, and it still does.
+                        let never: Arc<dyn Operator> = Arc::new(NoMatchOperator);
+                        (never, rule.operator.negated)
+                    } else {
+                        compile_operator_reporting(&rule.operator, &id)?
+                    };
 
                     let tags = own_tags(&rule.actions);
                     let compiled = CompiledRule {
@@ -377,6 +392,7 @@ impl CompiledRuleset {
                         variables: rule.variables,
                         operator,
                         operator_negated,
+                        operand_unresolvable,
                         operator_spec,
                         transformations,
                         multi_match: has_action(&rule.actions, |a| {
@@ -448,6 +464,7 @@ impl CompiledRuleset {
                         variables: vec![],
                         operator,
                         operator_negated: false,
+                        operand_unresolvable: false,
                         operator_spec,
                         transformations,
                         multi_match: has_action(&sec_action.actions, |a| {
@@ -521,6 +538,7 @@ impl CompiledRuleset {
         // Before the prefilter: an update's transformations change what a
         // rule's operator sees.
         apply_action_updates(&mut ruleset, updated_rules, unicode_map.as_ref());
+        report_unresolvable_operands(&unresolvable_operands);
         key_variables(&mut ruleset);
         index_prefilter(&mut ruleset);
 
@@ -1177,6 +1195,44 @@ fn reject_macro_in_compiled_operand(spec: &OperatorSpec, rule_id: &Option<String
         });
     }
     Ok(())
+}
+
+/// Whether a numeric operator's argument holds a macro on a collection the
+/// engine cannot resolve, counting each such macro in `seen`.
+///
+/// libmodsecurity would resolve the macro. Here it expands to an empty string,
+/// which a numeric operator reads as 0: `@gt %{env.MAX_LEN}` would compare
+/// against a limit of 0 and match every non-empty value. The rule is left
+/// unable to match instead, and [`report_unresolvable_operands`] says so.
+///
+/// A macro that can be resolved but has no value (`%{tx.unset}`) is not this
+/// case: it is 0 in libmodsecurity too.
+fn note_unresolvable_operand(spec: &OperatorSpec, seen: &mut BTreeMap<String, usize>) -> bool {
+    if !spec.name.reads_argument_as_integer() {
+        return false;
+    }
+    // A set, so a rule naming one macro twice is counted once.
+    let macros: BTreeSet<&str> = operand_macro::unresolvable(&spec.argument).collect();
+    for written in &macros {
+        *seen.entry(written.to_string()).or_default() += 1;
+    }
+    !macros.is_empty()
+}
+
+/// Warn once per distinct macro that left a numeric operator unable to match.
+///
+/// Deduplicated by the macro as written, with the number of rules using it,
+/// like [`report_unsupported_controls`]: a ruleset that reads one limit from
+/// `%{env.MAX_LEN}` in many rules has one thing to fix.
+fn report_unresolvable_operands(seen: &BTreeMap<String, usize>) {
+    for (operand, count) in seen {
+        tracing::warn!(
+            macro = %operand,
+            rules_affected = count,
+            "numeric operator argument uses a macro on a collection this \
+             engine cannot resolve; the operator will never match"
+        );
+    }
 }
 
 fn compile_operator_reporting(

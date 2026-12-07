@@ -143,29 +143,56 @@ pub(crate) fn integer(value: &[u8]) -> Option<i64> {
     std::str::from_utf8(value).ok()?.parse().ok()
 }
 
-/// The integer an argument names, unless it still holds a macro (which the
-/// transaction expands before the operator runs).
-fn target(arg: &[u8]) -> Option<i64> {
-    if arg.windows(2).any(|w| w == b"%{") {
-        return None;
+/// The integer a numeric operator reads from an operand.
+///
+/// libmodsecurity converts both the input and the operator argument with
+/// `atoll` (`operators/gt.cc`, `lt.cc`, `ge.cc`, `le.cc`) or with `stoi`,
+/// taking 0 if it throws (`operators/eq.cc`): leading whitespace is skipped,
+/// a sign belongs to the number, and conversion stops at the first byte that
+/// is not a digit. So an empty or non-numeric operand is 0 and `7abc` is 7,
+/// and the comparison always takes place.
+///
+/// A value outside the 64-bit range saturates, as glibc's `atoll` does. (For
+/// `@eq` this is wider than `stoi`, which is 32-bit and gives 0 beyond that.)
+pub(crate) fn leading_integer(operand: &[u8]) -> i64 {
+    // C's `isspace`: space, and `\t` `\n` `\v` `\f` `\r`.
+    let mut rest = &operand[operand
+        .iter()
+        .take_while(|b| matches!(b, b' ' | b'\t'..=b'\r'))
+        .count()..];
+    let negative = rest.first() == Some(&b'-');
+    if negative || rest.first() == Some(&b'+') {
+        rest = &rest[1..];
     }
-    integer(arg)
+    // Accumulated on the negative side, which holds one more value.
+    let mut value: i64 = 0;
+    for digit in rest.iter().take_while(|b| b.is_ascii_digit()) {
+        value = value
+            .saturating_mul(10)
+            .saturating_sub(i64::from(digit - b'0'));
+    }
+    if negative {
+        value
+    } else {
+        value.checked_neg().unwrap_or(i64::MAX)
+    }
 }
 
-/// A numeric comparison: `@eq`, `@gt`, `@lt`, `@ge`, `@le`. A value or an
-/// argument that is not an integer does not match.
+/// A numeric comparison: `@eq`, `@gt`, `@lt`, `@ge`, `@le`, of the value and
+/// the argument as [`leading_integer`] reads them. An argument with a macro is
+/// expanded by the transaction, which builds the operator from the result.
 macro_rules! numeric_operator {
     ($(#[$doc:meta])* $name:ident, $label:literal, $cmp:expr) => {
         $(#[$doc])*
         pub struct $name {
-            target: Option<i64>,
+            target: i64,
         }
 
         impl $name {
             /// Create the operator from its SecLang argument.
             pub fn new(value: impl AsRef<[u8]>) -> Self {
                 Self {
-                    target: target(value.as_ref()),
+                    target: leading_integer(value.as_ref()),
                 }
             }
         }
@@ -173,9 +200,10 @@ macro_rules! numeric_operator {
         impl Operator for $name {
             fn execute(&self, value: &[u8]) -> OperatorResult {
                 let compare: fn(i64, i64) -> bool = $cmp;
-                match (integer(value), self.target) {
-                    (Some(n), Some(target)) if compare(n, target) => OperatorResult::matched(value),
-                    _ => OperatorResult::no_match(),
+                if compare(leading_integer(value), self.target) {
+                    OperatorResult::matched(value)
+                } else {
+                    OperatorResult::no_match()
                 }
             }
 
@@ -268,6 +296,9 @@ mod tests {
         assert!(lt.execute(b"9").matched);
         assert!(!lt.execute(b"10").matched);
 
-        assert!(!EqOperator::new("0").execute(b"\xff").matched);
+        // Bytes that are not UTF-8 are read as they are: a non-digit ends the
+        // number, as `atoll` reads it.
+        assert!(EqOperator::new("0").execute(b"\xff").matched);
+        assert!(EqOperator::new("7").execute(b"7\xff").matched);
     }
 }

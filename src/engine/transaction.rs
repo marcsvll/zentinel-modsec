@@ -7,6 +7,7 @@ use std::time::Instant;
 use super::chain::ChainState;
 use super::control::{CtlDirective, TransactionControls};
 use super::intervention::Intervention;
+use super::operand_macro::{self, OperandMacro};
 use super::phase::Phase;
 use super::phase_cache::{PhaseCache, Resolved, ValueAt};
 use super::profile::{nanos, Profile, RuleProfile};
@@ -1101,13 +1102,14 @@ impl Transaction {
         // against the resolved value. Otherwise use the precompiled operator.
         let compile_start = timing.is_some().then(Instant::now);
         let dynamic_operator;
-        let operator: &dyn Operator = if rule.operator_spec.argument.contains("%{") {
-            let expanded = self.expand_operator_macros(&rule.operator_spec.argument);
-            dynamic_operator = compile_operator_with_bytes(rule.operator_spec.name, &expanded)?;
-            dynamic_operator.as_ref()
-        } else {
-            rule.operator.as_ref()
-        };
+        let operator: &dyn Operator =
+            if !rule.operand_unresolvable && rule.operator_spec.argument.contains("%{") {
+                let expanded = self.expand_operator_macros(&rule.operator_spec.argument);
+                dynamic_operator = compile_operator_with_bytes(rule.operator_spec.name, &expanded)?;
+                dynamic_operator.as_ref()
+            } else {
+                rule.operator.as_ref()
+            };
 
         // Apply transformations and match. With `multiMatch` the operator runs
         // against the value before any transformation and after each one that
@@ -1224,50 +1226,37 @@ impl Transaction {
     /// and `args.<name>`. An unresolved macro expands to the empty string,
     /// matching ModSecurity behaviour.
     fn expand_operator_macros(&self, arg: &str) -> Vec<u8> {
-        // Compiled once: this runs on every evaluation of an operator whose
-        // argument contains `%{`.
-        static MACRO: once_cell::sync::Lazy<regex::Regex> = once_cell::sync::Lazy::new(|| {
-            regex::Regex::new(r"%\{([^}]+)\}").expect("static macro regex is valid")
-        });
         // What a macro expands to is request data, so bytes; the text around
         // it is the rule's.
         let mut out = Vec::with_capacity(arg.len());
         let mut last = 0;
-        for caps in MACRO.captures_iter(arg) {
+        for caps in operand_macro::PATTERN.captures_iter(arg) {
             let whole = caps.get(0).expect("group 0 always participates");
             out.extend_from_slice(&arg.as_bytes()[last..whole.start()]);
             last = whole.end();
-            let inner = &caps[1];
-            let value: Vec<u8> = if inner.eq_ignore_ascii_case("MATCHED_VAR") {
-                self.matched_vars
+            let value: Vec<u8> = match OperandMacro::parse(&caps[1]) {
+                Some(OperandMacro::MatchedVar) => self
+                    .matched_vars
                     .last()
                     .map(|(_, v)| v.clone())
-                    .unwrap_or_default()
-            } else if inner.eq_ignore_ascii_case("MATCHED_VAR_NAME") {
-                self.matched_vars
+                    .unwrap_or_default(),
+                Some(OperandMacro::MatchedVarName) => self
+                    .matched_vars
                     .last()
                     .map(|(n, _)| n.clone())
-                    .unwrap_or_default()
-            } else if inner.eq_ignore_ascii_case("REMOTE_ADDR") {
-                self.request.client_ip.clone().into_bytes()
-            } else {
-                let (collection, name) = match inner.split_once(['.', ':']) {
-                    Some((c, n)) => (c.to_ascii_lowercase(), n),
-                    None => ("tx".to_string(), inner),
-                };
-                match collection.as_str() {
-                    "tx" => first_value(self.tx.get(name)),
-                    "request_headers" => {
-                        first_value(self.request.headers.get(name.to_ascii_lowercase()))
-                    }
-                    "args" => first_value(
-                        self.request
-                            .args_get
-                            .get(name)
-                            .or_else(|| self.request.args_post.get(name)),
-                    ),
-                    _ => Vec::new(),
+                    .unwrap_or_default(),
+                Some(OperandMacro::RemoteAddr) => self.request.client_ip.clone().into_bytes(),
+                Some(OperandMacro::Tx(name)) => first_value(self.tx.get(name)),
+                Some(OperandMacro::RequestHeader(name)) => {
+                    first_value(self.request.headers.get(name.to_ascii_lowercase()))
                 }
+                Some(OperandMacro::Arg(name)) => first_value(
+                    self.request
+                        .args_get
+                        .get(name)
+                        .or_else(|| self.request.args_post.get(name)),
+                ),
+                None => Vec::new(),
             };
             out.extend_from_slice(&value);
         }
