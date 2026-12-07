@@ -12,10 +12,14 @@ fuzz_target!(|data: &[u8]| {
     if text.len() > 64 * 1024 {
         return;
     }
-    // `Include` and the `FromFile` operators read files: the parser is the subject here,
-    // not the filesystem of the machine running the fuzzer.
+    // `Include` and the operators that read a file (`@pmFromFile`, `@ipMatchFromFile` and
+    // their aliases `@pmf`, `@ipMatchF`) read files: the parser is the subject here, not
+    // the filesystem of the machine running the fuzzer.
     let lower = text.to_ascii_lowercase();
-    if lower.contains("include") || lower.contains("fromfile") {
+    if ["include", "fromfile", "@pmf", "@ipmatchf"]
+        .iter()
+        .any(|word| lower.contains(word))
+    {
         return;
     }
     let _ = ModSecurity::from_string(text);
