@@ -92,6 +92,24 @@ SecRule REQUEST_URI "@contains /" "id:2,phase:1,deny,chain,tag:'OWASP_CRS'"
     assert!(!blocked(rules, "/"));
 }
 
+/// A chain is removed by its starter's tags. Its link, which inherits the
+/// tags of phase 2's SecDefaultAction when the starter is in phase 1, is not
+/// removed alone: that ended the chain at the starter and made the next rule
+/// its last link (security review of 0.18.0).
+#[test]
+fn remove_by_tag_does_not_remove_a_link_alone() {
+    let rules = r#"
+SecRuleEngine On
+SecDefaultAction "phase:2,log,pass,tag:'phase2'"
+SecAction "id:1,phase:1,pass,nolog,ctl:ruleRemoveByTag=phase2"
+SecRule ARGS:a "@streq x" "id:10,phase:1,deny,chain"
+    SecRule ARGS:b "@streq y" ""
+SecRule ARGS:c "@streq z" "id:11,phase:1,pass,nolog"
+"#;
+    assert!(blocked(rules, "/?a=x&b=y"), "the chain still fires");
+    assert!(!blocked(rules, "/?a=x&c=z"), "rule 11 is not its last link");
+}
+
 /// A SecAction carries its tags too: v3 compares them as a rule's.
 #[test]
 fn remove_by_tag_skips_a_tagged_secaction() {

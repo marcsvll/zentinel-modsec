@@ -607,10 +607,14 @@ impl Transaction {
             // ctl:ruleRemoveById or ctl:ruleRemoveByTag excluded this rule for
             // this transaction. Skip it as though it were not in the ruleset --
             // including its chain links, which cannot fire without their
-            // starter.
-            if self
-                .controls
-                .is_rule_removed(rule.id.as_deref(), &rule.tags)
+            // starter. A link is not asked: in ModSecurity a chain is removed
+            // by its starter's id and tags, and a link's tags (inherited from
+            // SecDefaultAction) removing it alone would end the chain early and
+            // make the next rule its last link.
+            if !chain_state.in_chain
+                && self
+                    .controls
+                    .is_rule_removed(rule.id.as_deref(), &rule.tags)
             {
                 if rule.is_chain {
                     chain_state.reset();
