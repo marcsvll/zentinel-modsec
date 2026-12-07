@@ -1,0 +1,8 @@
+SecRule ARGS \
+  "@contains a" \
+  "id:1,phase:2,pass,\
+   t:none"
+\SecAction "id:2,phase:1,pass"
+SecRule \ARGS "@contains b" "id:3,phase:2,pass" \
+
+SecMarker X

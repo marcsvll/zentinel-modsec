@@ -53,6 +53,9 @@ pub struct Lexer<'a> {
     /// Separators ModSecurity v3 rejects that have been warned about, so
     /// that each one is reported once per input.
     reported_separators: Vec<char>,
+    /// Where a quote the input never closes opened (line, column): everything
+    /// after it was read as one argument, which the parser refuses.
+    unterminated_quote: Option<(usize, usize)>,
 }
 
 impl<'a> Lexer<'a> {
@@ -64,7 +67,13 @@ impl<'a> Lexer<'a> {
             column: 1,
             at_line_start: true,
             reported_separators: Vec::new(),
+            unterminated_quote: None,
         }
+    }
+
+    /// Where the first quote the input opened and never closed is.
+    pub(super) fn unterminated_quote(&self) -> Option<(usize, usize)> {
+        self.unterminated_quote
     }
 
     /// Read a directive whose full argument is one literal, including unquoted spaces.
@@ -73,7 +82,7 @@ impl<'a> Lexer<'a> {
         let mut continued = false;
         loop {
             let mut line = String::new();
-            while self.peek().is_some_and(|ch| ch != '\n') {
+            while self.peek().is_some_and(|ch| !is_line_terminator(ch)) {
                 line.push(self.advance().unwrap());
             }
             let line = line.trim();
@@ -229,7 +238,10 @@ impl<'a> Lexer<'a> {
             }
             '"' | '\'' => {
                 let quote = self.advance().unwrap();
-                let s = self.read_quoted_string(quote);
+                let (s, closed) = self.read_quoted_string(quote);
+                if !closed {
+                    self.unterminated_quote.get_or_insert((line, column));
+                }
                 Some(Token {
                     kind: TokenKind::QuotedString(s),
                     line,
@@ -288,9 +300,12 @@ impl<'a> Lexer<'a> {
     }
 
     /// Read a quoted string, handling line continuation.
-    fn read_quoted_string(&mut self, quote: char) -> String {
+    /// The string up to the closing `quote`, and whether the quote was closed
+    /// (the input may end first).
+    fn read_quoted_string(&mut self, quote: char) -> (String, bool) {
         let mut s = String::new();
         let mut escaped = false;
+        let mut closed = false;
 
         while let Some(c) = self.advance() {
             if escaped {
@@ -326,13 +341,14 @@ impl<'a> Lexer<'a> {
             } else if c == '\\' {
                 escaped = true;
             } else if c == quote {
+                closed = true;
                 break;
             } else {
                 s.push(c);
             }
         }
 
-        s
+        (s, closed)
     }
 
     /// Read an unquoted word, handling backslash-newline continuation.

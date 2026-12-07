@@ -1,0 +1,7 @@
+SecRule ARGS "@contains a" "id:1,phase:2,deny,tag:'t1',msg:'m one'"
+SecRuleRemoveByTag t1 SecRuleRemoveByMsg 'm one'
+SecRuleRemoveByTag "t2" \
+  continued
+SecRuleUpdateTargetByTag t1 "!ARGS:x|ARGS_NAMES"
+SecRuleUpdateTargetByMsg "m one" !REQUEST_COOKIES:y
+SecRuleRemoveByMsg

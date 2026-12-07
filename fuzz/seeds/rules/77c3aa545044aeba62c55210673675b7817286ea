@@ -1,0 +1,7 @@
+SecRuleEngine On
+SecDefaultAction "phase:2,log,deny,status:418,tag:'d'"
+SecAction "id:1,phase:1,pass,nolog,ctl:ruleRemoveByTag=d,ctl:ruleRemoveByTag="
+SecRule ARGS "@containsWord sel" "id:2,phase:2,block,chain"
+  SecRule ARGS:n "!@eq %{env.X}" "t:none"
+SecRule ARGS:n "@gt %{tx.limit}%{GEO:x}" "id:3,phase:2,pass"
+SecRule ARGS:n "@le %{request_headers.x}" "id:4,phase:2,pass"

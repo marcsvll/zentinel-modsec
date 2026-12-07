@@ -1,0 +1,2 @@
+SecRuleEngine OnSecRule ARGS "@contains a""id:1,phase:2,pass" 
+SecRule ARGS "@rx b" "id:2,phase:2,pass" SecAction "id:3,phase:1,pass"SecMarker END SecRule ARGS　"@streq c" "id:4,phase:2,pass"

@@ -102,6 +102,19 @@ impl Parser {
             }
         }
 
+        // ModSecurity v3 refuses the file with a syntax error. Read to the end
+        // of the input, the quoted argument would hide every directive after it
+        // while the rules loaded: some directives (unknown ones, an invalid
+        // SecRuleUpdateActionById) are skipped with a warning.
+        if let Some((line, column)) = lexer.unterminated_quote() {
+            self.location.line = line;
+            self.location.column = column;
+            return Err(Error::parse(
+                "a quote opened here is never closed".to_string(),
+                self.location.to_string(),
+            ));
+        }
+
         Ok(())
     }
 
