@@ -753,6 +753,18 @@ impl Transaction {
                 } else {
                     rule.id.clone()
                 };
+                // A `SecRuleUpdateActionById`'s `setvar`s run once the rule,
+                // with its whole chain, has matched
+                // (`executeActionsAfterFullMatch`, `src/rule_with_actions.cc`).
+                if !counted {
+                    let acting = match chain_state.chain_start {
+                        Some(start) if chain_state.in_chain => &rules[start],
+                        _ => rule,
+                    };
+                    for op in &acting.full_match_setvars {
+                        self.apply_setvar(op);
+                    }
+                }
                 let action_result = if chain_state.in_chain {
                     if let Some(ref id) = fired_id {
                         self.matched_rules.push(id.clone());

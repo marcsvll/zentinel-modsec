@@ -1,0 +1,11 @@
+SecRuleEngine On
+SecDefaultAction "phase:2,log,pass"
+SecRuleUpdateActionById 1 "t:urlDecode,t:none,t:lowercase,msg:'Updated',tag:'reviewed',setvar:tx.n=+1,deny,status:404"
+SecRule ARGS "@contains attack" "id:1,phase:2,block,msg:'Own',chain"
+SecRule ARGS:b "@contains x" ""
+SecAction "id:2,phase:1,pass,nolog"
+SecRuleUpdateActionById 2 block
+SecRuleUpdateActionById 3-4 "id:9,phase:1,chain,rev:1,nolog"
+SecRuleUpdateActionById 1:1 'redirect:https://example.org/'
+SecRuleUpdateActionById abc pass
+SecRuleUpdateActionById 1
