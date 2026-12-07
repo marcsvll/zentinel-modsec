@@ -7,7 +7,9 @@ mod pattern;
 mod traits;
 mod validation;
 
-pub use comparison::{BeginsWithOperator, ContainsOperator, EndsWithOperator, StreqOperator};
+pub use comparison::{
+    BeginsWithOperator, ContainsOperator, ContainsWordOperator, EndsWithOperator, StreqOperator,
+};
 pub use comparison::{EqOperator, GeOperator, GtOperator, LeOperator, LtOperator};
 pub use detection::{DetectSqliOperator, DetectXssOperator};
 pub use network::IpMatchOperator;
@@ -76,7 +78,7 @@ pub fn compile_operator(spec: &OperatorSpec) -> Result<Arc<dyn Operator>> {
         OperatorName::InspectFile | OperatorName::FuzzyHash | OperatorName::Rsub => {
             Ok(Arc::new(NoMatchOperator))
         }
-        OperatorName::ContainsWord => Ok(Arc::new(ContainsOperator::new(argument))),
+        OperatorName::ContainsWord => Ok(Arc::new(ContainsWordOperator::new(argument))),
         OperatorName::Within => Ok(Arc::new(WithinOperator::new(argument))),
         OperatorName::StrMatch => Ok(Arc::new(ContainsOperator::new(argument))),
         OperatorName::Ne => Ok(Arc::new(NeOperator::new(argument))),
@@ -93,9 +95,10 @@ pub fn compile_operator_with_bytes(
     argument: &[u8],
 ) -> Result<Arc<dyn Operator>> {
     Ok(match name {
-        OperatorName::Contains | OperatorName::ContainsWord | OperatorName::StrMatch => {
+        OperatorName::Contains | OperatorName::StrMatch => {
             Arc::new(ContainsOperator::new(argument))
         }
+        OperatorName::ContainsWord => Arc::new(ContainsWordOperator::new(argument)),
         OperatorName::BeginsWith => Arc::new(BeginsWithOperator::new(argument)),
         OperatorName::EndsWith => Arc::new(EndsWithOperator::new(argument)),
         OperatorName::StreQ => Arc::new(StreqOperator::new(argument)),

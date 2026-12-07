@@ -42,6 +42,56 @@ impl Operator for ContainsOperator {
     }
 }
 
+/// ContainsWord operator (@containsWord): the argument where no ASCII letter
+/// adjoins it, compared case-sensitively, as ModSecurity v3 finds a word
+/// (`operators/contains_word.cc:26-74`, `acceptableChar`).
+pub struct ContainsWordOperator {
+    word: Vec<u8>,
+    /// Every occurrence, overlapping ones included, linear in the value.
+    finder: aho_corasick::AhoCorasick,
+}
+
+impl ContainsWordOperator {
+    /// Create the operator from its SecLang argument.
+    pub fn new(word: impl AsRef<[u8]>) -> Self {
+        let word = word.as_ref().to_vec();
+        let finder = aho_corasick::AhoCorasick::new([&word])
+            .expect("one needle of any length always builds");
+        Self { word, finder }
+    }
+}
+
+impl Operator for ContainsWordOperator {
+    fn execute(&self, value: &[u8]) -> OperatorResult {
+        if self.word.is_empty() {
+            return OperatorResult::matched(Vec::new());
+        }
+        // v3 tests the neighbouring bytes only for an ASCII letter: any other
+        // byte, a digit, `_` or one of a multi-byte character, is a boundary.
+        // After a rejected occurrence it searches on from the next byte
+        // (`str.find(paramTarget, pos + 1)`), so an overlapping one counts.
+        let is_letter = |i: usize| value.get(i).is_some_and(u8::is_ascii_alphabetic);
+        let found = self
+            .finder
+            .find_overlapping_iter(value)
+            .any(|m| (m.start() == 0 || !is_letter(m.start() - 1)) && !is_letter(m.end()));
+        if found {
+            OperatorResult::matched(self.word.clone())
+        } else {
+            OperatorResult::no_match()
+        }
+    }
+
+    fn name(&self) -> &'static str {
+        "containsWord"
+    }
+
+    fn need(&self) -> Option<crate::prefilter::Need> {
+        // The word itself is in every value it matches.
+        crate::prefilter::Need::of_literal(&self.word, false)
+    }
+}
+
 /// Begins with operator (@beginsWith).
 pub struct BeginsWithOperator {
     prefix: Vec<u8>,
