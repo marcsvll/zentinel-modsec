@@ -4,7 +4,9 @@
 //! or `\n`). Content-Type comes from the input, so every body processor (urlencoded,
 //! multipart, JSON, XML) is reached. Nothing may panic; a slow input is caught by the
 //! run's `-timeout`. The URI, header names and values and the body reach the engine as
-//! the bytes they are, UTF-8 or not.
+//! the bytes they are, UTF-8 or not. The 9500xx rules add what the CRS does not use but a
+//! configuration may: `@containsWord`, numeric operators on request data and on macros,
+//! `SecRuleUpdateActionById` and `ctl:ruleRemoveByTag`.
 #![no_main]
 use std::sync::OnceLock;
 
@@ -44,6 +46,13 @@ SecRule MULTIPART_STRICT_ERROR "!@eq 0" "id:200003,phase:2,pass,log,t:none,setva
 SecRule ARGS "@rx ^(?:a|b)$" "id:950000,phase:2,pass,log,chain,t:none,t:trim,t:lowercase"
   SecRule ARGS_NAMES "@rx ^x" "t:none,t:sha1,t:hexEncode,setvar:tx.anomaly_score=+1"
 SecRule ARGS:ctl "@unconditionalMatch" "id:950001,phase:2,pass,nolog,ctl:ruleRemoveTargetByTag=attack-sqli;ARGS:ctl,ctl:ruleRemoveById=942200"
+SecRule ARGS|REQUEST_HEADERS "@containsWord select" "id:950010,phase:2,pass,log,t:none,t:lowercase,setvar:tx.anomaly_score=+1"
+SecRuleUpdateActionById 950010 "t:urlDecodeUni,setvar:tx.words=+1,pass"
+SecRule ARGS:n|REQUEST_HEADERS:Content-Length "@gt 100" "id:950011,phase:2,pass,log,t:none,setvar:tx.anomaly_score=+1"
+SecRule ARGS:n "@le %{request_headers.x-limit}" "id:950012,phase:2,pass,log,t:none,setvar:tx.anomaly_score=+1"
+SecRule ARGS:n "!@eq %{env.MAX}" "id:950013,phase:2,pass,nolog,t:none"
+SecRule ARGS:skip "@containsWord crs" "id:950014,phase:1,pass,nolog,ctl:ruleRemoveByTag=attack-sqli"
+SecRule ARGS "@contains union" "id:950015,phase:2,pass,log,t:none,tag:'attack-sqli',setvar:tx.anomaly_score=+1"
 SecRule TX:ANOMALY_SCORE "@ge %{tx.inbound_anomaly_score_threshold}" "id:949110,phase:2,deny,status:403,log,t:none"
 "#;
 
