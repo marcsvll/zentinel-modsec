@@ -66,3 +66,20 @@ fn the_prefilter_keeps_the_boundary_check() {
     assert_eq!(matched_rules(rules, "/?a=x&b=labels"), [] as [&str; 0]);
     assert_eq!(matched_rules(rules, "/?a=x&b=a+label"), ["1"]);
 }
+
+/// A word taken from the request through a macro is searched without an
+/// automaton built from it: a 64 KiB header used to take seconds of CPU per
+/// evaluation (security review of 0.18.0).
+#[test]
+fn a_long_word_from_the_request_is_searched_in_linear_time() {
+    let word = "a".repeat(64 * 1024);
+    let started = std::time::Instant::now();
+    let op = ContainsWordOperator::new(&word);
+    assert!(op.execute(format!("-{word}-").as_bytes()).matched);
+    assert!(!op.execute(format!("-{word}b").as_bytes()).matched);
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(2),
+        "{:?}",
+        started.elapsed()
+    );
+}

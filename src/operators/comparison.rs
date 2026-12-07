@@ -9,24 +9,24 @@ use super::traits::{Operator, OperatorResult};
 /// Contains operator (@contains).
 pub struct ContainsOperator {
     needle: Vec<u8>,
-    /// A searcher built once, linear in the value: the needle can be request
-    /// data (`@contains %{request_headers.x}`) and the value a whole body.
-    finder: aho_corasick::AhoCorasick,
+    /// A searcher linear in the value, built in time linear in the needle:
+    /// the needle can be request data (`@contains %{request_headers.x}`), built
+    /// on every evaluation, and the value a whole body.
+    finder: memchr::memmem::Finder<'static>,
 }
 
 impl ContainsOperator {
     /// Create the operator from its SecLang argument.
     pub fn new(needle: impl AsRef<[u8]>) -> Self {
         let needle = needle.as_ref().to_vec();
-        let finder = aho_corasick::AhoCorasick::new([&needle])
-            .expect("one needle of any length always builds");
+        let finder = memchr::memmem::Finder::new(&needle).into_owned();
         Self { needle, finder }
     }
 }
 
 impl Operator for ContainsOperator {
     fn execute(&self, value: &[u8]) -> OperatorResult {
-        if self.needle.is_empty() || self.finder.is_match(value) {
+        if self.needle.is_empty() || self.finder.find(value).is_some() {
             OperatorResult::matched(self.needle.clone())
         } else {
             OperatorResult::no_match()
@@ -47,16 +47,15 @@ impl Operator for ContainsOperator {
 /// (`operators/contains_word.cc:26-74`, `acceptableChar`).
 pub struct ContainsWordOperator {
     word: Vec<u8>,
-    /// Every occurrence, overlapping ones included, linear in the value.
-    finder: aho_corasick::AhoCorasick,
+    /// As for [`ContainsOperator`]: the word can come from the request.
+    finder: memchr::memmem::Finder<'static>,
 }
 
 impl ContainsWordOperator {
     /// Create the operator from its SecLang argument.
     pub fn new(word: impl AsRef<[u8]>) -> Self {
         let word = word.as_ref().to_vec();
-        let finder = aho_corasick::AhoCorasick::new([&word])
-            .expect("one needle of any length always builds");
+        let finder = memchr::memmem::Finder::new(&word).into_owned();
         Self { word, finder }
     }
 }
@@ -71,15 +70,15 @@ impl Operator for ContainsWordOperator {
         // After a rejected occurrence it searches on from the next byte
         // (`str.find(paramTarget, pos + 1)`), so an overlapping one counts.
         let is_letter = |i: usize| value.get(i).is_some_and(u8::is_ascii_alphabetic);
-        let found = self
-            .finder
-            .find_overlapping_iter(value)
-            .any(|m| (m.start() == 0 || !is_letter(m.start() - 1)) && !is_letter(m.end()));
-        if found {
-            OperatorResult::matched(self.word.clone())
-        } else {
-            OperatorResult::no_match()
+        let mut start = 0;
+        while let Some(offset) = value.get(start..).and_then(|rest| self.finder.find(rest)) {
+            let pos = start + offset;
+            if (pos == 0 || !is_letter(pos - 1)) && !is_letter(pos + self.word.len()) {
+                return OperatorResult::matched(self.word.clone());
+            }
+            start = pos + 1;
         }
+        OperatorResult::no_match()
     }
 
     fn name(&self) -> &'static str {
