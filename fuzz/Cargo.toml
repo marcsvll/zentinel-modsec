@@ -52,3 +52,10 @@ bench = false
 
 # Not a member of a workspace above it.
 [workspace]
+
+[[bin]]
+name = "rules_include"
+path = "fuzz_targets/rules_include.rs"
+test = false
+doc = false
+bench = false
