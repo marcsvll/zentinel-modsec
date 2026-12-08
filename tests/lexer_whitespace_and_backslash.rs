@@ -25,35 +25,38 @@ fn rules_after_other_whitespace_are_loaded() {
     }
 }
 
+/// U+0085, U+2028 and U+2029 are line breaks in an editor and ordinary
+/// characters in ModSecurity v3: whichever reading the engine took, a review of
+/// the file would see something else. Loading refuses them, wherever they are,
+/// and says where.
 #[test]
-fn unicode_line_terminators_end_a_directive() {
+fn unicode_line_terminators_are_refused() {
     for terminator in ["\u{85}", "\u{2028}", "\u{2029}"] {
-        let rules = format!("{FIRST}{terminator}{LAST}");
-        assert_eq!(matched_rules(&rules), ["701", "702"], "{terminator:?}");
-    }
-}
-
-#[test]
-fn unicode_line_terminators_end_a_comment() {
-    for terminator in ["\u{85}", "\u{2028}", "\u{2029}"] {
-        let rules = format!("{FIRST}\n# note{terminator}{LAST}");
-        assert_eq!(matched_rules(&rules), ["701", "702"], "{terminator:?}");
-    }
-}
-
-#[test]
-fn unicode_line_terminators_end_a_rule_id_list() {
-    for terminator in ["\u{85}", "\u{2028}", "\u{2029}"] {
-        let rules = format!("{FIRST}\nSecRuleRemoveById 701{terminator}{LAST}");
-        assert_eq!(matched_rules(&rules), ["702"], "{terminator:?}");
-    }
-}
-
-#[test]
-fn unicode_line_terminators_end_a_target_update() {
-    for terminator in ["\u{85}", "\u{2028}", "\u{2029}"] {
-        let rules = format!("{FIRST}\nSecRuleUpdateTargetById 999 ARGS{terminator}{LAST}");
-        assert_eq!(matched_rules(&rules), ["701", "702"], "{terminator:?}");
+        for (rules, location) in [
+            (format!("{FIRST}{terminator}{LAST}"), "1:32"),
+            (format!("{FIRST}\n# note{terminator}{LAST}"), "2:7"),
+            (
+                format!("{FIRST}\nSecRuleRemoveById 701{terminator}{LAST}"),
+                "2:22",
+            ),
+            (
+                format!("{FIRST}\nSecRuleUpdateTargetById 999 ARGS{terminator}{LAST}"),
+                "2:33",
+            ),
+            (
+                format!("SecAction \"id:1,phase:1,pass,msg:'a{terminator}b'\""),
+                "1:36",
+            ),
+            (format!("{FIRST}\r\n\t{terminator}"), "2:2"),
+        ] {
+            let error = ModSecurity::from_string(&rules)
+                .err()
+                .map(|e| e.to_string())
+                .unwrap_or_default();
+            let code_point = format!("U+{:04X}", u32::from(terminator.chars().next().unwrap()));
+            assert!(error.contains(&code_point), "{rules:?}: {error}");
+            assert!(error.contains(location), "{rules:?}: {error}");
+        }
     }
 }
 
@@ -71,9 +74,6 @@ fn whitespace_modsecurity_v3_rejects_is_warned_about() {
         ("\x0b", "U+000B"),
         ("\u{a0}", "U+00A0"),
         ("\u{2003}", "U+2003"),
-        ("\u{85}", "U+0085"),
-        ("\u{2028}", "U+2028"),
-        ("\u{2029}", "U+2029"),
     ] {
         let rules = format!("{FIRST}\n{separator}{LAST}");
         let warnings = load_warnings(&rules);
@@ -84,13 +84,6 @@ fn whitespace_modsecurity_v3_rejects_is_warned_about() {
             "{rules:?}: {warnings}"
         );
     }
-}
-
-#[test]
-fn unicode_line_terminator_ending_a_comment_is_warned_about() {
-    let warnings = load_warnings(&format!("{FIRST}\n# note\u{2028}{LAST}"));
-    assert!(warnings.contains("U+2028"), "{warnings}");
-    assert!(warnings.contains("line=2 column=7"), "{warnings}");
 }
 
 #[test]

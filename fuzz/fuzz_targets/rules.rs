@@ -22,5 +22,10 @@ fuzz_target!(|data: &[u8]| {
     {
         return;
     }
-    let _ = ModSecurity::from_string(text);
+    let loaded = ModSecurity::from_string(text);
+    // A Unicode line terminator anywhere is refused: an editor and ModSecurity v3 would
+    // read the text differently.
+    if text.contains(['\u{85}', '\u{2028}', '\u{2029}']) {
+        assert!(loaded.is_err(), "a Unicode line terminator loaded");
+    }
 });

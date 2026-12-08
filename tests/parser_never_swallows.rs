@@ -3,8 +3,6 @@
 //! security review of 0.18.0 after the lexer stopped dropping directives at a
 //! Unicode line terminator (6390400).
 
-mod log_capture;
-
 use zentinel_modsec::ModSecurity;
 
 fn loaded_ids(rules: &str) -> Vec<String> {
@@ -16,19 +14,17 @@ fn loaded_ids(rules: &str) -> Vec<String> {
     tx.matched_rules().to_vec()
 }
 
-/// A directive whose argument is the rest of its line ends at a Unicode line
-/// terminator too, as every other directive does.
+/// A directive whose argument is the rest of its line, followed by a Unicode
+/// line terminator, is refused as every other text with one is.
 #[test]
-fn a_one_argument_directive_ends_at_a_unicode_line_terminator() {
+fn a_one_argument_directive_before_a_unicode_line_terminator_is_refused() {
     for directive in ["SecRuleRemoveByTag foo", "SecRuleRemoveByMsg foo"] {
         for terminator in ['\u{85}', '\u{2028}', '\u{2029}'] {
             let rules = format!(
                 "{directive}{terminator}SecRule ARGS \"@contains attack\" \"id:1,phase:2,pass\""
             );
-            let (ids, _) = log_capture::capture_log(|| loaded_ids(&rules));
-            assert_eq!(
-                ids,
-                ["1"],
+            assert!(
+                ModSecurity::from_string(&rules).is_err(),
                 "{directive} then U+{:04X}",
                 u32::from(terminator)
             );

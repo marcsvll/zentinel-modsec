@@ -573,7 +573,7 @@ fn the_disruptive_action_that_runs_decides_what_is_disarmed() {
 fn each_directive_carries_the_comment_above_it() {
     let rules = format!(
         "{DENY}# first\nSecRuleUpdateActionById 1 nolog\n\n# not adjacent\n\n\
-         SecRuleUpdateActionById 1 \"msg:'m'\"\n# third\u{2028}SecRuleUpdateActionById 1 \"tag:'t'\""
+         SecRuleUpdateActionById 1 \"msg:'m'\"\n# third\nSecRuleUpdateActionById 1 \"tag:'t'\""
     );
     let msc = ModSecurity::from_string(&rules).unwrap();
     let comments: Vec<Option<String>> = msc.ruleset().disarmed_by_updates()[0]

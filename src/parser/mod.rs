@@ -94,6 +94,7 @@ impl Parser {
     }
 
     fn parse_input(&mut self, input: &str) -> Result<()> {
+        self.refuse_unicode_line_terminators(input)?;
         let mut lexer = Lexer::new(input);
         // The last comment and the line it is on.
         let mut last_comment: Option<(usize, String)> = None;
@@ -140,6 +141,33 @@ impl Parser {
         }
 
         Ok(())
+    }
+
+    /// Refuses U+0085, U+2028 and U+2029 anywhere in the text. A text editor
+    /// shows each as a line break; ModSecurity v3 reads it as an ordinary
+    /// character. Either reading hides something from a review: after
+    /// `# note<U+2028>`, a directive v3 takes as part of the comment would run
+    /// here, and one an editor shows on its own line would not run in v3.
+    fn refuse_unicode_line_terminators(&mut self, input: &str) -> Result<()> {
+        let Some((at, c)) = input
+            .char_indices()
+            .find(|&(_, c)| matches!(c, '\u{85}' | '\u{2028}' | '\u{2029}'))
+        else {
+            return Ok(());
+        };
+        let before = &input[..at];
+        self.location.line = before.matches('\n').count() + 1;
+        self.location.column = before.rsplit('\n').next().unwrap_or("").chars().count() + 1;
+        Err(Error::parse(
+            format!(
+                "U+{:04X} is a line break in an editor and not in ModSecurity v3; \
+                 end the line with a newline, or write it as an escape (\\x{{{:04x}}}) \
+                 in a pattern",
+                u32::from(c),
+                u32::from(c)
+            ),
+            self.location.to_string(),
+        ))
     }
 
     /// Parse a configuration file.

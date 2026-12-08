@@ -3,7 +3,8 @@
 //! (the include line goes where a second NUL is, or at the end). Any input loads or returns
 //! an error, and every `SecRuleUpdateActionById` the ruleset reports is located where it
 //! was written: in the included file or in the including text, on a line of it as the
-//! lexer counts lines, with the comment above it starting with `#`.
+//! lexer counts lines (a text with a Unicode line terminator does not load), with the
+//! comment above it starting with `#`.
 #![no_main]
 use std::path::PathBuf;
 use std::sync::OnceLock;
@@ -20,9 +21,10 @@ fn included_path() -> &'static PathBuf {
     })
 }
 
-/// Lines as the lexer ends them: `\n`, U+0085, U+2028, U+2029.
+/// Lines as the lexer ends them in a text that loads, which holds no Unicode line
+/// terminator.
 fn line_count(text: &str) -> usize {
-    text.split(['\n', '\u{85}', '\u{2028}', '\u{2029}']).count()
+    text.split('\n').count()
 }
 
 fuzz_target!(|data: &[u8]| {
@@ -58,6 +60,9 @@ fuzz_target!(|data: &[u8]| {
     let Ok(msc) = ModSecurity::from_string(&config) else {
         return;
     };
+    // No text loads with a Unicode line terminator in it (the included file may not have
+    // been read: the `Include` line can be inside a quoted argument).
+    assert!(!config.contains(['\u{85}', '\u{2028}', '\u{2029}']));
     for disarmed in msc.ruleset().disarmed_by_updates() {
         for directive in &disarmed.directives {
             let location = &directive.location;

@@ -32,7 +32,8 @@ pub enum TokenKind {
 }
 
 /// Whether `c` ends a line. Besides `\n` these are the Unicode line
-/// terminators, which a text editor shows as a line break.
+/// terminators, which a text editor shows as a line break. The parser refuses
+/// a text with one before lexing it (`Parser::refuse_unicode_line_terminators`).
 pub(super) fn is_line_terminator(c: char) -> bool {
     matches!(c, '\n' | '\u{85}' | '\u{2028}' | '\u{2029}')
 }
