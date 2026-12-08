@@ -53,6 +53,9 @@ pub struct Parser {
     /// each of the five phases -- so a single flat list would let the last
     /// directive parsed govern every phase.
     default_actions: HashMap<u8, Vec<Action>>,
+    /// The comment on the line right above the directive being parsed, as
+    /// the lexer counts lines, if that line is one.
+    comment_above: Option<String>,
 }
 
 impl Parser {
@@ -62,6 +65,7 @@ impl Parser {
             directives: Vec::new(),
             location: SourceLocation::default(),
             default_actions: HashMap::new(),
+            comment_above: None,
         }
     }
 
@@ -91,6 +95,8 @@ impl Parser {
 
     fn parse_input(&mut self, input: &str) -> Result<()> {
         let mut lexer = Lexer::new(input);
+        // The last comment and the line it is on.
+        let mut last_comment: Option<(usize, String)> = None;
 
         while let Some(token) = lexer.next_token() {
             self.location.line = token.line;
@@ -98,11 +104,15 @@ impl Parser {
 
             match token.kind {
                 TokenKind::Directive(name) => {
+                    self.comment_above = last_comment
+                        .take()
+                        .filter(|(line, _)| line.checked_add(1) == Some(token.line))
+                        .map(|(_, text)| text);
                     let directive = self.parse_directive(&name, &mut lexer)?;
                     self.directives.push(directive);
                 }
                 TokenKind::Comment => {
-                    // Skip comments
+                    last_comment = Some((token.line, lexer.take_comment()));
                 }
                 TokenKind::Newline => {
                     // Skip blank lines
@@ -470,6 +480,7 @@ impl Parser {
             id,
             actions,
             location: self.location.clone(),
+            comment_above: self.comment_above.clone(),
         })
     }
 

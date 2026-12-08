@@ -39,6 +39,9 @@ pub enum Directive {
         actions: Vec<Action>,
         /// Where the directive was written.
         location: SourceLocation,
+        /// The comment on the line right above it, `#` included, as the
+        /// lexer counts lines, if that line is one.
+        comment_above: Option<String>,
     },
     /// SecRequestBodyAccess directive.
     SecRequestBodyAccess(bool),

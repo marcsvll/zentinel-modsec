@@ -265,15 +265,27 @@ pub struct CompiledRuleset {
 pub struct DisarmedRule {
     /// The rule.
     pub rule_id: u64,
-    /// The SecLang name of the blocking action taken away (`deny`, `drop`,
-    /// `redirect`, `block`).
+    /// The SecLang name of the rule's disruptive action before the update
+    /// (`deny`, `drop`, `redirect`, `block`; `pass` or `none` for a rule an
+    /// `allow` was given).
     pub action: &'static str,
-    /// How: the update has no disruptive action, or its `block` resolves to
-    /// one that does not block.
+    /// How, as a clause after "SecRuleUpdateActionById": the update has no
+    /// disruptive action, or the one that runs (its last, `block` resolved
+    /// through `SecDefaultAction`) does not block or is an `allow`.
     pub reason: String,
-    /// Where each directive taking part was written: those with an action
-    /// other than a transformation.
-    pub locations: Vec<SourceLocation>,
+    /// The directives taking part: those with an action other than a
+    /// transformation.
+    pub directives: Vec<UpdateDirective>,
+}
+
+/// A `SecRuleUpdateActionById` taking part in an update.
+#[derive(Debug, Clone)]
+pub struct UpdateDirective {
+    /// Where it was written.
+    pub location: SourceLocation,
+    /// The comment on the line right above it, `#` included, as the parser
+    /// counts lines, if that line is one.
+    pub comment_above: Option<String>,
 }
 
 /// Rule engine operating mode.
@@ -760,6 +772,7 @@ fn collect_action_updates(directives: &[Directive]) -> HashMap<u64, ActionUpdate
             id,
             actions,
             location,
+            comment_above,
         } = directive
         else {
             continue;
@@ -776,7 +789,10 @@ fn collect_action_updates(directives: &[Directive]) -> HashMap<u64, ActionUpdate
             }
         }
         if takes_part {
-            update.locations.push(location.clone());
+            update.directives.push(UpdateDirective {
+                location: location.clone(),
+                comment_above: comment_above.clone(),
+            });
         }
     }
     for (action, count) in ignored {
@@ -811,8 +827,8 @@ fn configuration_action(action: &Action) -> Option<&'static str> {
 struct ActionUpdate {
     /// Their actions, in the order written.
     actions: Vec<Action>,
-    /// Where those with an action other than a transformation were written.
-    locations: Vec<SourceLocation>,
+    /// Those with an action other than a transformation.
+    directives: Vec<UpdateDirective>,
 }
 
 /// A compiled rule a `SecRuleUpdateActionById` names.
@@ -821,7 +837,7 @@ struct UpdatedRule {
     phase: Phase,
     index: usize,
     update: Vec<Action>,
-    locations: Vec<SourceLocation>,
+    directives: Vec<UpdateDirective>,
     /// The `SecDefaultAction` of the rule's phase when it was declared.
     defaults: Vec<Action>,
     /// Whether the parser merged `defaults` into the rule's actions, as it
@@ -852,7 +868,7 @@ fn note_updated_rule(
         phase: rule.phase,
         index,
         update: update.actions.clone(),
-        locations: update.locations.clone(),
+        directives: update.directives.clone(),
         defaults: defaults.get(&rule.phase).cloned().unwrap_or_default(),
         inherits_defaults,
     });
@@ -974,32 +990,27 @@ fn apply_action_update(
         .any(|action| !matches!(action, Action::Transformation(_)))
     {
         let id = updated.id;
-        let reason = match disruptive.as_slice() {
-            [] => Some(format!("gives rule {id} no disruptive action")),
-            [Action::Disruptive(resolved)]
-                if !is_blocking(resolved)
-                    && updated
-                        .update
-                        .contains(&Action::Disruptive(DisruptiveAction::Block)) =>
-            {
-                Some(format!(
-                    "has a `block` that resolves to `{}` through SecDefaultAction",
-                    disruptive_name(resolved)
-                ))
-            }
-            _ => None,
-        };
-        if let Some(reason) = reason {
-            warn_blocking_action_removed(rule, id, &reason);
-            let taken = rule.actions.iter().find_map(|action| match action {
-                Action::Disruptive(d) if is_blocking(d) => Some(disruptive_name(d)),
+        // The disruptive action that ran before the update, and the one that
+        // runs after it: the last, as each one replaces the one before.
+        let last = |list: &[Action]| {
+            list.iter().rev().find_map(|action| match action {
+                Action::Disruptive(d) => Some(d.clone()),
                 _ => None,
-            });
-            disarmed = taken.map(|action| DisarmedRule {
+            })
+        };
+        let before = last(&rule.actions);
+        let after = last(&disruptive);
+        let written = last(&updated.update);
+        if let Some(reason) = disarming(id, before.as_ref(), after.as_ref(), written.as_ref()) {
+            tracing::warn!(
+                rule_id = id,
+                "SecRuleUpdateActionById {reason}, as ModSecurity v3 runs the update"
+            );
+            disarmed = Some(DisarmedRule {
                 rule_id: id,
-                action,
+                action: before.as_ref().map_or("none", disruptive_name),
                 reason,
-                locations: updated.locations.clone(),
+                directives: updated.directives.clone(),
             });
         }
         actions.retain(|action| !matches!(action, Action::Disruptive(_)));
@@ -1031,29 +1042,49 @@ fn apply_action_update(
     Ok(disarmed)
 }
 
-/// Warn that an update takes away the blocking action of rule `id`, its own
-/// or the one it inherited from `SecDefaultAction`, which the parser has
-/// merged into its actions. `reason` says how: the update has no disruptive
-/// action, or its `block` resolves to a phase default that does not block
-/// (`pass` in CRS's anomaly scoring mode). ModSecurity v3 drops the action as
-/// well, but a tuning line such as `SecRuleUpdateActionById 949110 "nolog"`
-/// did nothing while the directive was ignored, so a ruleset that had one
-/// would stop blocking unnoticed.
-fn warn_blocking_action_removed(rule: &CompiledRule, id: u64, reason: &str) {
-    for action in &rule.actions {
-        let Action::Disruptive(action) = action else {
-            continue;
-        };
-        if !is_blocking(action) {
-            continue;
-        }
-        let action = disruptive_name(action);
-        tracing::warn!(
-            rule_id = id,
-            action,
-            "SecRuleUpdateActionById {reason}, so it takes away the rule's \
-             `{action}`, as ModSecurity v3 does; the rule no longer blocks"
-        );
+/// Whether an update disarms rule `id`, and how, as a clause after
+/// "SecRuleUpdateActionById". `before` is the rule's disruptive action,
+/// `after` the update's that runs, `written` that one as the update wrote it
+/// (`block` before it is resolved).
+///
+/// ModSecurity v3 runs the update so (`rule_with_actions.cc`); a tuning line
+/// such as `SecRuleUpdateActionById 949110 "nolog"` did nothing while the
+/// directive was ignored, and an update that ends with `pass` or `allow`, or
+/// with a `block` the CRS's anomaly scoring mode resolves to `pass`, is as
+/// easy to write without seeing that the rule stops blocking.
+fn disarming(
+    id: u64,
+    before: Option<&DisruptiveAction>,
+    after: Option<&DisruptiveAction>,
+    written: Option<&DisruptiveAction>,
+) -> Option<String> {
+    if let Some(
+        allow @ (DisruptiveAction::Allow
+        | DisruptiveAction::AllowPhase
+        | DisruptiveAction::AllowRequest),
+    ) = after
+    {
+        return Some(format!(
+            "ends with `{}`, which lets the request through",
+            disruptive_name(allow)
+        ));
+    }
+    let lost = before.filter(|d| is_blocking(d))?;
+    let lost = disruptive_name(lost);
+    match (after, written) {
+        (None, _) => Some(format!(
+            "has no disruptive action, so rule {id} loses its `{lost}` and no longer blocks"
+        )),
+        (Some(after), Some(DisruptiveAction::Block)) if !is_blocking(after) => Some(format!(
+            "ends with `block`, which resolves to `{}` through SecDefaultAction, so rule \
+             {id} loses its `{lost}` and no longer blocks",
+            disruptive_name(after)
+        )),
+        (Some(after), _) if !is_blocking(after) => Some(format!(
+            "ends with `{}`, so rule {id} loses its `{lost}` and no longer blocks",
+            disruptive_name(after)
+        )),
+        _ => None,
     }
 }
 

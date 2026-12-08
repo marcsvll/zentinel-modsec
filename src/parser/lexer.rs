@@ -56,6 +56,8 @@ pub struct Lexer<'a> {
     /// Where a quote the input never closes opened (line, column): everything
     /// after it was read as one argument, which the parser refuses.
     unterminated_quote: Option<(usize, usize)>,
+    /// The text of the last comment read, `#` included.
+    comment: String,
 }
 
 impl<'a> Lexer<'a> {
@@ -68,7 +70,14 @@ impl<'a> Lexer<'a> {
             at_line_start: true,
             reported_separators: Vec::new(),
             unterminated_quote: None,
+            comment: String::new(),
         }
+    }
+
+    /// The text of the comment the last [`TokenKind::Comment`] was, `#`
+    /// included, up to the line terminator that ended it.
+    pub(super) fn take_comment(&mut self) -> String {
+        std::mem::take(&mut self.comment)
     }
 
     /// Where the first quote the input opened and never closed is.
@@ -222,14 +231,17 @@ impl<'a> Lexer<'a> {
                 })
             }
             '#' => {
-                // Comment - skip to end of line
+                // Comment - to the end of the line, kept for the parser
+                // (`Parser::comment_above`).
+                let mut text = String::new();
                 while let Some(c) = self.peek() {
                     if is_line_terminator(c) {
                         self.advance_separator();
                         break;
                     }
-                    self.advance();
+                    text.extend(self.advance());
                 }
+                self.comment = text;
                 Some(Token {
                     kind: TokenKind::Comment,
                     line,

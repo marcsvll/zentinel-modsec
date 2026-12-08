@@ -385,7 +385,10 @@ fn an_update_whose_block_resolves_to_pass_warns() {
     let log = load_log(rules);
     assert!(log.contains("rule_id=1"), "{log}");
     assert!(log.contains("`deny`"), "{log}");
-    assert!(log.contains("`block` that resolves to `pass`"), "{log}");
+    assert!(
+        log.contains("ends with `block`, which resolves to `pass`"),
+        "{log}"
+    );
     assert!(log.contains("no longer blocks"), "{log}");
     assert!(!blocked(rules, "/?q=attack"));
 }
@@ -449,7 +452,7 @@ fn the_ruleset_reports_the_rules_updates_disarm() {
         .disarmed_by_updates()
         .iter()
         .map(|d| {
-            let lines: Vec<usize> = d.locations.iter().map(|l| l.line).collect();
+            let lines: Vec<usize> = d.directives.iter().map(|u| u.location.line).collect();
             (d.rule_id, d.action, lines)
         })
         .collect();
@@ -484,9 +487,106 @@ fn a_directive_after_an_include_is_located_in_the_including_text() {
     let msc = ModSecurity::from_string(&rules).unwrap();
     let locations: Vec<(Option<std::path::PathBuf>, usize)> = msc.ruleset().disarmed_by_updates()
         [0]
-    .locations
+    .directives
     .iter()
-    .map(|l| (l.file.clone(), l.line))
+    .map(|u| (u.location.file.clone(), u.location.line))
     .collect();
     assert_eq!(locations, [(Some(included), 1), (None, 4)]);
+}
+
+/// The disruptive action that runs decides whether an update disarms a rule:
+/// the update's last, `block` resolved through `SecDefaultAction`. One that
+/// ends with `allow` disarms whatever the rule did (security review).
+#[test]
+fn the_disruptive_action_that_runs_decides_what_is_disarmed() {
+    let pass_default = "SecRuleEngine On\nSecDefaultAction \"phase:2,log,pass\"\n";
+    let rule = |action: &str| format!("SecRule ARGS \"@contains a\" \"id:1,phase:2,{action}\"\n");
+    let disarmed = |rules: String| -> Option<String> {
+        let msc = ModSecurity::from_string(&rules).unwrap();
+        let found = msc
+            .ruleset()
+            .disarmed_by_updates()
+            .first()
+            .map(|d| d.reason.clone());
+        found
+    };
+    for (rules, how) in [
+        (
+            format!(
+                "{pass_default}{}SecRuleUpdateActionById 1 \"deny,block\"",
+                rule("deny")
+            ),
+            "resolves to `pass`",
+        ),
+        (
+            format!(
+                "{pass_default}{}SecRuleUpdateActionById 1 deny\nSecRuleUpdateActionById 1 block",
+                rule("deny")
+            ),
+            "resolves to `pass`",
+        ),
+        (
+            format!("{DENY}SecRuleUpdateActionById 1 \"deny,pass\""),
+            "ends with `pass`",
+        ),
+        (
+            format!("{DENY}SecRuleUpdateActionById 1 allow"),
+            "lets the request through",
+        ),
+        (
+            format!(
+                "SecRuleEngine On\n{}SecRuleUpdateActionById 1 \"allow:phase\"",
+                rule("pass")
+            ),
+            "lets the request through",
+        ),
+        (
+            format!(
+                "SecRuleEngine On\n{}SecRuleUpdateActionById 1 pass",
+                rule("drop")
+            ),
+            "loses its `drop`",
+        ),
+    ] {
+        let reason = disarmed(rules.clone()).unwrap_or_else(|| panic!("not reported: {rules}"));
+        assert!(reason.contains(how), "{rules}: {reason}");
+    }
+    for rules in [
+        format!("{DENY}SecRuleUpdateActionById 1 \"pass,deny\""),
+        format!(
+            "SecRuleEngine On\n{}SecRuleUpdateActionById 1 deny",
+            rule("drop")
+        ),
+        format!(
+            "SecRuleEngine On\n{}SecRuleUpdateActionById 1 nolog",
+            rule("pass")
+        ),
+    ] {
+        assert_eq!(disarmed(rules.clone()), None, "{rules}");
+    }
+}
+
+/// Each directive taking part carries the comment on the line above it, as the
+/// parser counts lines: an embedding checks an acceptance there without reading
+/// the file again.
+#[test]
+fn each_directive_carries_the_comment_above_it() {
+    let rules = format!(
+        "{DENY}# first\nSecRuleUpdateActionById 1 nolog\n\n# not adjacent\n\n\
+         SecRuleUpdateActionById 1 \"msg:'m'\"\n# third\u{2028}SecRuleUpdateActionById 1 \"tag:'t'\""
+    );
+    let msc = ModSecurity::from_string(&rules).unwrap();
+    let comments: Vec<Option<String>> = msc.ruleset().disarmed_by_updates()[0]
+        .directives
+        .iter()
+        .map(|u| u.comment_above.clone())
+        .collect();
+    assert_eq!(
+        comments,
+        [
+            Some("# first".to_string()),
+            None,
+            Some("# third".to_string())
+        ]
+    );
 }
