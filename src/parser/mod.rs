@@ -71,11 +71,25 @@ impl Parser {
     }
 
     /// Parse a configuration string with file location.
+    ///
+    /// The location of the text that included this one (`Include`) is restored
+    /// on return: the directives after the include are its, and their
+    /// locations name its file, not the included one.
     pub fn parse_with_location(&mut self, input: &str, file: Option<&Path>) -> Result<()> {
-        self.location.file = file.map(|p| p.to_path_buf());
-        self.location.line = 1;
-        self.location.column = 1;
+        let outer = std::mem::replace(
+            &mut self.location,
+            SourceLocation {
+                file: file.map(|p| p.to_path_buf()),
+                line: 1,
+                column: 1,
+            },
+        );
+        let parsed = self.parse_input(input);
+        self.location = outer;
+        parsed
+    }
 
+    fn parse_input(&mut self, input: &str) -> Result<()> {
         let mut lexer = Lexer::new(input);
 
         while let Some(token) = lexer.next_token() {

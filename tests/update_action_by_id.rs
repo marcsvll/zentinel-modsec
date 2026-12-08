@@ -464,3 +464,29 @@ fn the_ruleset_reports_the_rules_updates_disarm() {
     assert!(reasons[0].contains("no disruptive action"), "{reasons:?}");
     assert!(reasons[1].contains("resolves to `pass`"), "{reasons:?}");
 }
+
+/// After an `Include` the parser is back in the including text: a directive
+/// written there is located in it, not in the included file (the location kept
+/// the included file's name, and its line from the including text).
+#[test]
+fn a_directive_after_an_include_is_located_in_the_including_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let included = dir.path().join("included.conf");
+    std::fs::write(
+        &included,
+        "SecRuleUpdateActionById 1 \"msg:'in the file'\"\n",
+    )
+    .unwrap();
+    let rules = format!(
+        "{DENY}Include \"{}\"\nSecRuleUpdateActionById 1 nolog\n",
+        included.display()
+    );
+    let msc = ModSecurity::from_string(&rules).unwrap();
+    let locations: Vec<(Option<std::path::PathBuf>, usize)> = msc.ruleset().disarmed_by_updates()
+        [0]
+    .locations
+    .iter()
+    .map(|l| (l.file.clone(), l.line))
+    .collect();
+    assert_eq!(locations, [(Some(included), 1), (None, 4)]);
+}
