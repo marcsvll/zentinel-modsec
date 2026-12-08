@@ -452,7 +452,11 @@ impl Parser {
                 return None;
             }
         };
-        Some(Directive::SecRuleUpdateActionById { id, actions })
+        Some(Directive::SecRuleUpdateActionById {
+            id,
+            actions,
+            location: self.location.clone(),
+        })
     }
 
     /// Parse a SecRuleUpdateTargetByTag or SecRuleUpdateTargetByMsg directive.

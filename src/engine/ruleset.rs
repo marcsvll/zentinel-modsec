@@ -1,7 +1,7 @@
 //! Compiled ruleset for efficient rule matching.
 
 use crate::actions::{execute_actions, SetVarOp};
-use crate::error::Result;
+use crate::error::{Result, SourceLocation};
 use crate::operators::{compile_operator, NoMatchOperator, Operator};
 use crate::parser::{
     Action, DataAction, Directive, DisruptiveAction, FlowAction, MetadataAction, OperatorName,
@@ -252,6 +252,28 @@ pub struct CompiledRuleset {
     /// (`SecResponseBodyMimeType`); `None` when no directive set them, and then
     /// every response body is.
     response_body_mime_types: Option<BTreeSet<String>>,
+    /// The rules a `SecRuleUpdateActionById` left without their blocking
+    /// action.
+    disarmed: Vec<DisarmedRule>,
+}
+
+/// A rule a `SecRuleUpdateActionById` left without its blocking action, as
+/// ModSecurity v3 runs the update (`SecRuleUpdateActionById 949110 "nolog"`
+/// stops the CRS's blocking rule from blocking). Loading warns; an embedding
+/// may refuse it.
+#[derive(Debug, Clone)]
+pub struct DisarmedRule {
+    /// The rule.
+    pub rule_id: u64,
+    /// The SecLang name of the blocking action taken away (`deny`, `drop`,
+    /// `redirect`, `block`).
+    pub action: &'static str,
+    /// How: the update has no disruptive action, or its `block` resolves to
+    /// one that does not block.
+    pub reason: String,
+    /// Where each directive taking part was written: those with an action
+    /// other than a transformation.
+    pub locations: Vec<SourceLocation>,
 }
 
 /// Rule engine operating mode.
@@ -273,6 +295,7 @@ impl CompiledRuleset {
             rules: Rules::new(),
             engine_mode: RuleEngineMode::default(),
             response_body_mime_types: None,
+            disarmed: Vec::new(),
         }
     }
 
@@ -587,6 +610,12 @@ impl CompiledRuleset {
             })
     }
 
+    /// The rules a `SecRuleUpdateActionById` left without their blocking
+    /// action, in the order the rules were compiled.
+    pub fn disarmed_by_updates(&self) -> &[DisarmedRule] {
+        &self.disarmed
+    }
+
     /// The media types `SecResponseBodyMimeType` set, `None` when none did.
     pub fn response_body_mime_types(&self) -> Option<&BTreeSet<String>> {
         self.response_body_mime_types.as_ref()
@@ -723,19 +752,31 @@ fn apply_target_updates(ruleset: &mut CompiledRuleset, updates: &[TargetUpdate])
 /// message (`RulesExceptions::loadUpdateActionById`,
 /// `src/rules_exceptions.cc:34-56`). They are dropped here too, with a
 /// warning.
-fn collect_action_updates(directives: &[Directive]) -> HashMap<u64, Vec<Action>> {
-    let mut updates: HashMap<u64, Vec<Action>> = HashMap::new();
+fn collect_action_updates(directives: &[Directive]) -> HashMap<u64, ActionUpdate> {
+    let mut updates: HashMap<u64, ActionUpdate> = HashMap::new();
     let mut ignored: BTreeMap<&'static str, usize> = BTreeMap::new();
     for directive in directives {
-        let Directive::SecRuleUpdateActionById { id, actions } = directive else {
+        let Directive::SecRuleUpdateActionById {
+            id,
+            actions,
+            location,
+        } = directive
+        else {
             continue;
         };
         let update = updates.entry(*id).or_default();
+        let mut takes_part = false;
         for action in actions {
             match configuration_action(action) {
                 Some(name) => *ignored.entry(name).or_default() += 1,
-                None => update.push(action.clone()),
+                None => {
+                    takes_part |= !matches!(action, Action::Transformation(_));
+                    update.actions.push(action.clone());
+                }
             }
+        }
+        if takes_part {
+            update.locations.push(location.clone());
         }
     }
     for (action, count) in ignored {
@@ -765,12 +806,22 @@ fn configuration_action(action: &Action) -> Option<&'static str> {
     })
 }
 
+/// The `SecRuleUpdateActionById` directives naming one rule.
+#[derive(Default)]
+struct ActionUpdate {
+    /// Their actions, in the order written.
+    actions: Vec<Action>,
+    /// Where those with an action other than a transformation were written.
+    locations: Vec<SourceLocation>,
+}
+
 /// A compiled rule a `SecRuleUpdateActionById` names.
 struct UpdatedRule {
     id: u64,
     phase: Phase,
     index: usize,
     update: Vec<Action>,
+    locations: Vec<SourceLocation>,
     /// The `SecDefaultAction` of the rule's phase when it was declared.
     defaults: Vec<Action>,
     /// Whether the parser merged `defaults` into the rule's actions, as it
@@ -783,7 +834,7 @@ struct UpdatedRule {
 fn note_updated_rule(
     rule: &CompiledRule,
     index: usize,
-    updates: &HashMap<u64, Vec<Action>>,
+    updates: &HashMap<u64, ActionUpdate>,
     defaults: &HashMap<Phase, Vec<Action>>,
     inherits_defaults: bool,
     updated: &mut Vec<UpdatedRule>,
@@ -800,7 +851,8 @@ fn note_updated_rule(
         id,
         phase: rule.phase,
         index,
-        update: update.clone(),
+        update: update.actions.clone(),
+        locations: update.locations.clone(),
         defaults: defaults.get(&rule.phase).cloned().unwrap_or_default(),
         inherits_defaults,
     });
@@ -812,7 +864,7 @@ fn note_updated_rule(
 /// each rule it evaluates (`executeActionsAfterFullMatch`,
 /// `src/rule_with_actions.cc`). Now that the update takes effect, a
 /// mistyped ID is worth reporting.
-fn report_unmatched_action_updates(updates: &HashMap<u64, Vec<Action>>, updated: &[UpdatedRule]) {
+fn report_unmatched_action_updates(updates: &HashMap<u64, ActionUpdate>, updated: &[UpdatedRule]) {
     let matched: HashSet<u64> = updated.iter().map(|rule| rule.id).collect();
     let unmatched: BTreeSet<u64> = updates
         .keys()
@@ -865,12 +917,14 @@ fn apply_action_updates(
         else {
             continue;
         };
-        if let Err(error) = apply_action_update(rule, &updated, unicode_map) {
-            tracing::warn!(
+        match apply_action_update(rule, &updated, unicode_map) {
+            Ok(Some(disarmed)) => ruleset.disarmed.push(disarmed),
+            Ok(None) => {}
+            Err(error) => tracing::warn!(
                 rule_id = rule.id.as_deref().unwrap_or_default(),
                 %error,
                 "SecRuleUpdateActionById was skipped"
-            );
+            ),
         }
     }
 }
@@ -879,7 +933,7 @@ fn apply_action_update(
     rule: &mut CompiledRule,
     updated: &UpdatedRule,
     unicode_map: Option<&Arc<UnicodeMap>>,
-) -> Result<()> {
+) -> Result<Option<DisarmedRule>> {
     let defaults = &updated.defaults;
     let mut actions = rule.actions.clone();
     let mut own_actions = Vec::new();
@@ -913,6 +967,7 @@ fn apply_action_update(
         }
     }
 
+    let mut disarmed = None;
     if updated
         .update
         .iter()
@@ -936,6 +991,16 @@ fn apply_action_update(
         };
         if let Some(reason) = reason {
             warn_blocking_action_removed(rule, id, &reason);
+            let taken = rule.actions.iter().find_map(|action| match action {
+                Action::Disruptive(d) if is_blocking(d) => Some(disruptive_name(d)),
+                _ => None,
+            });
+            disarmed = taken.map(|action| DisarmedRule {
+                rule_id: id,
+                action,
+                reason,
+                locations: updated.locations.clone(),
+            });
         }
         actions.retain(|action| !matches!(action, Action::Disruptive(_)));
     }
@@ -963,7 +1028,7 @@ fn apply_action_update(
     rule.transformations = extract_transformations(&actions, unicode_map)?;
     rule.full_match_setvars = execute_actions(&setvars, None, &[]).setvar_ops;
     rule.actions = actions;
-    Ok(())
+    Ok(disarmed)
 }
 
 /// Warn that an update takes away the blocking action of rule `id`, its own

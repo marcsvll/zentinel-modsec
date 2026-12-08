@@ -427,3 +427,40 @@ fn an_update_to_a_removed_rule_warns() {
     assert!(log.contains("the rule was removed"), "{log}");
     assert!(!blocked(&rules, "/?q=attack"));
 }
+
+/// The ruleset reports each rule an update disarmed, with where the directives
+/// taking part were written, for an embedding that refuses them.
+#[test]
+fn the_ruleset_reports_the_rules_updates_disarm() {
+    let rules = "SecRuleEngine On\n\
+         SecDefaultAction \"phase:2,log,pass\"\n\
+         SecRule ARGS \"@contains a\" \"id:1,phase:2,deny\"\n\
+         SecRuleUpdateActionById 1 \"t:lowercase\"\n\
+         SecRuleUpdateActionById 1 nolog\n\
+         SecRule ARGS \"@contains b\" \"id:2,phase:2,deny\"\n\
+         SecRuleUpdateActionById 2 block\n\
+         SecRule ARGS \"@contains c\" \"id:3,phase:2,deny\"\n\
+         SecRuleUpdateActionById 3 \"deny,nolog\"\n\
+         SecRule ARGS \"@contains d\" \"id:4,phase:2,pass\"\n\
+         SecRuleUpdateActionById 4 nolog";
+    let msc = ModSecurity::from_string(rules).unwrap();
+    let disarmed: Vec<_> = msc
+        .ruleset()
+        .disarmed_by_updates()
+        .iter()
+        .map(|d| {
+            let lines: Vec<usize> = d.locations.iter().map(|l| l.line).collect();
+            (d.rule_id, d.action, lines)
+        })
+        .collect();
+    // Rule 1: the transformations-only directive (line 4) does not take part.
+    assert_eq!(disarmed, [(1, "deny", vec![5]), (2, "deny", vec![7])]);
+    let reasons: Vec<&str> = msc
+        .ruleset()
+        .disarmed_by_updates()
+        .iter()
+        .map(|d| d.reason.as_str())
+        .collect();
+    assert!(reasons[0].contains("no disruptive action"), "{reasons:?}");
+    assert!(reasons[1].contains("resolves to `pass`"), "{reasons:?}");
+}

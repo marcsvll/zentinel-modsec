@@ -37,6 +37,8 @@ pub enum Directive {
         id: u64,
         /// Actions to run with that rule, as ModSecurity v3 runs them.
         actions: Vec<Action>,
+        /// Where the directive was written.
+        location: SourceLocation,
     },
     /// SecRequestBodyAccess directive.
     SecRequestBodyAccess(bool),
