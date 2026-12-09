@@ -101,12 +101,31 @@ impl<'a> Lexer<'a> {
     pub(super) fn remaining_argument(&mut self) -> String {
         let mut text = String::new();
         let mut continued = false;
+        // Where the last continuation's backslash was, and whether a word ended
+        // right before it.
+        let mut joint: Option<(usize, usize, bool)> = None;
         loop {
-            let mut line = String::new();
+            let (start_line, start_column) = (self.line, self.column);
+            let mut raw = String::new();
             while self.peek().is_some_and(|ch| !is_line_terminator(ch)) {
-                line.push(self.advance().unwrap());
+                raw.push(self.advance().unwrap());
             }
-            let line = line.trim();
+            // A word on both sides of the continuation: v3 reads two words.
+            if let Some((line, column, word_before)) = joint.take() {
+                let goes_on = raw
+                    .chars()
+                    .next()
+                    .is_some_and(|c| !c.is_whitespace() && c != '#');
+                if word_before && goes_on {
+                    self.split_word.get_or_insert((line, column));
+                }
+            }
+            let line = raw.trim();
+            if let Some(prefix) = line.strip_suffix('\\') {
+                let column = start_column + raw.trim_end().chars().count() - 1;
+                let word_before = prefix.chars().last().is_some_and(|c| !c.is_whitespace());
+                joint = Some((start_line, column, word_before));
+            }
             if continued && line.is_empty() {
                 // Nothing was continued: the directive ends at the blank line.
                 break;
@@ -229,6 +248,51 @@ impl<'a> Lexer<'a> {
     /// Get the next token.
     pub fn next_token(&mut self) -> Option<Token> {
         self.skip_whitespace();
+        // skip_whitespace has consumed every line continuation, so backslashes
+        // here that lead into no word are stray. They have always been ignored.
+        // A run of them is looked at once (a call, or a look ahead, per backslash
+        // made a text of backslashes deep or quadratic); its last one continues
+        // the line when a line break follows.
+        while self.peek() == Some('\\') {
+            let mut ahead = self.input.clone();
+            let mut run = 0usize;
+            while ahead.peek() == Some(&'\\') {
+                ahead.next();
+                run += 1;
+            }
+            let next = ahead.peek().copied();
+            if next.is_some_and(|c| !c.is_whitespace() && !matches!(c, '"' | '\'' | '#')) {
+                break; // a word with leading backslashes (`\\server\share`)
+            }
+            let continues = match next {
+                Some('\n') => true,
+                Some('\r') => {
+                    ahead.next();
+                    ahead.peek() == Some(&'\n')
+                }
+                _ => false,
+            };
+            let stray = if continues { run - 1 } else { run };
+            if stray == 0 {
+                // The lone backslash continues the line: skip_whitespace takes it.
+                let at = (self.line, self.column);
+                self.skip_whitespace();
+                if (self.line, self.column) == at {
+                    break;
+                }
+                continue;
+            }
+            tracing::warn!(
+                line = self.line,
+                column = self.column,
+                count = stray,
+                "ignoring stray backslashes"
+            );
+            for _ in 0..stray {
+                self.advance();
+            }
+            self.skip_whitespace();
+        }
 
         let line = self.line;
         let column = self.column;
@@ -272,13 +336,6 @@ impl<'a> Lexer<'a> {
                     column,
                 })
             }
-            '\\' if !self.backslash_starts_word() => {
-                // skip_whitespace has consumed every line continuation, so
-                // this backslash is stray. It has always been ignored.
-                tracing::warn!(line, column, "ignoring stray backslash");
-                self.advance();
-                self.next_token()
-            }
             _ => {
                 // Capture at_line_start BEFORE reading the word (since advance() will set it to false)
                 let was_at_line_start = self.at_line_start;
@@ -299,16 +356,6 @@ impl<'a> Lexer<'a> {
                 Some(Token { kind, line, column })
             }
         }
-    }
-
-    /// Whether the backslashes at the current position lead into a word, as
-    /// in `\\server\share`, rather than standing alone before whitespace, a
-    /// quote, a comment or the end of input.
-    fn backslash_starts_word(&self) -> bool {
-        self.input
-            .clone()
-            .find(|&c| c != '\\')
-            .is_some_and(|c| !c.is_whitespace() && !matches!(c, '"' | '\'' | '#'))
     }
 
     /// Consume a `\r` that directly precedes `\n`, so a CRLF line ending is

@@ -3,6 +3,32 @@
 use libfuzzer_sys::fuzz_target;
 use zentinel_modsec::ModSecurity;
 
+/// The text with every line continuation taken out as the lexer takes it (the
+/// backslash, the line break, the indentation after it): a word a file-reading
+/// directive or operator is filtered on can be split by one inside quotes.
+fn joined(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            let mut ahead = chars.clone();
+            if ahead.peek() == Some(&'\r') {
+                ahead.next();
+            }
+            if ahead.peek() == Some(&'\n') {
+                ahead.next();
+                while matches!(ahead.peek(), Some(' ' | '\t')) {
+                    ahead.next();
+                }
+                chars = ahead;
+                continue;
+            }
+        }
+        out.push(c);
+    }
+    out
+}
+
 fuzz_target!(|data: &[u8]| {
     let Ok(text) = std::str::from_utf8(data) else {
         return;
@@ -15,7 +41,7 @@ fuzz_target!(|data: &[u8]| {
     // `Include` and the operators that read a file (`@pmFromFile`, `@ipMatchFromFile` and
     // their aliases `@pmf`, `@ipMatchF`) read files: the parser is the subject here, not
     // the filesystem of the machine running the fuzzer.
-    let lower = text.to_ascii_lowercase();
+    let lower = joined(text).to_ascii_lowercase();
     if ["include", "fromfile", "@pmf", "@ipmatchf"]
         .iter()
         .any(|word| lower.contains(word))

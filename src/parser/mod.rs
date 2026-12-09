@@ -61,12 +61,24 @@ pub struct Parser {
     include_stack: Vec<PathBuf>,
     /// `Include` reads the files it names; off, it only records them.
     follow_includes: bool,
+    /// Files and bytes `Include` has read in this parse, against
+    /// [`MAX_INCLUDED_FILES`] and [`MAX_INCLUDED_BYTES`].
+    included: (usize, u64),
 }
 
 /// How deep `Include` may nest. ModSecurity v3 has no limit (a cycle reads
 /// until it runs out of file descriptors); configurations nest two or three
 /// levels.
 pub const MAX_INCLUDE_DEPTH: usize = 32;
+
+/// How many files one parse may read through `Include`, the same file
+/// counted each time: the depth bounds recursion, not a tree that includes
+/// a file twice at each level (2^31 reads at depth 32).
+pub const MAX_INCLUDED_FILES: usize = 4096;
+
+/// How many bytes one parse may read through `Include` (the CRS is about
+/// 1 MiB).
+pub const MAX_INCLUDED_BYTES: u64 = 256 * 1024 * 1024;
 
 impl Parser {
     /// Create a new parser.
@@ -78,13 +90,17 @@ impl Parser {
             comment_above: None,
             include_stack: Vec::new(),
             follow_includes: true,
+            included: (0, 0),
         }
     }
 
     /// Whether `Include` reads the files it names (the default). Off, an
     /// `Include` is only returned as a directive, its path resolved and not
     /// read: a tool that lists a configuration's files (`neblina migrate`), or
-    /// one that refuses them, reads nothing it was not given.
+    /// one that refuses them, reads nothing it was not given. Resolving a path
+    /// still looks it up (`exists`); operators that load files
+    /// (`@pmFromFile`, `@ipMatchFromFile`) and `SecUnicodeMapFile` read them
+    /// when the rules are compiled, not here.
     #[must_use]
     pub fn follow_includes(mut self, follow: bool) -> Self {
         self.follow_includes = follow;
@@ -124,16 +140,7 @@ impl Parser {
         while let Some(token) = lexer.next_token() {
             self.location.line = token.line;
             self.location.column = token.column;
-            if let Some((line, column)) = lexer.split_word() {
-                self.location.line = line;
-                self.location.column = column;
-                return Err(Error::parse(
-                    "a line continuation inside a word: ModSecurity v3 reads two words \
-                     there; put the continuation between words"
-                        .to_string(),
-                    self.location.to_string(),
-                ));
-            }
+            self.refuse_split_word(&lexer)?;
 
             match token.kind {
                 TokenKind::Directive(name) => {
@@ -159,6 +166,9 @@ impl Parser {
             }
         }
 
+        // The last directive's words were read after the last check.
+        self.refuse_split_word(&lexer)?;
+
         // ModSecurity v3 refuses the file with a syntax error. Read to the end
         // of the input, the quoted argument would hide every directive after it
         // while the rules loaded: some directives (unknown ones, an invalid
@@ -173,6 +183,22 @@ impl Parser {
         }
 
         Ok(())
+    }
+
+    /// Refuses a line continuation the lexer found inside a word (`Inc\<LF>lude`):
+    /// ModSecurity v3 ends a word at a continuation and reads two words there.
+    fn refuse_split_word(&mut self, lexer: &Lexer<'_>) -> Result<()> {
+        let Some((line, column)) = lexer.split_word() else {
+            return Ok(());
+        };
+        self.location.line = line;
+        self.location.column = column;
+        Err(Error::parse(
+            "a line continuation inside a word: ModSecurity v3 reads two words there; put \
+             the continuation between words"
+                .to_string(),
+            self.location.to_string(),
+        ))
     }
 
     /// Refuses U+0085, U+2028 and U+2029 anywhere in the text. A text editor
@@ -229,10 +255,25 @@ impl Parser {
                 self.location.to_string(),
             ));
         }
+        let size = std::fs::metadata(path).map_or(0, |m| m.len());
+        let (files, bytes) = self.included;
+        if files >= MAX_INCLUDED_FILES || bytes.saturating_add(size) > MAX_INCLUDED_BYTES {
+            return Err(Error::parse(
+                format!(
+                    "Include read more than {MAX_INCLUDED_FILES} files or {} MiB",
+                    MAX_INCLUDED_BYTES / (1024 * 1024)
+                ),
+                self.location.to_string(),
+            ));
+        }
         let content = std::fs::read_to_string(path).map_err(|e| Error::RuleFileLoad {
             path: path.to_path_buf(),
             source: e,
         })?;
+        self.included = (
+            files.saturating_add(1),
+            bytes.saturating_add(content.len() as u64),
+        );
         self.include_stack.push(canonical);
         let parsed = self.parse_with_location(&content, Some(path));
         self.include_stack.pop();
@@ -717,6 +758,9 @@ impl Parser {
     /// Parse an Include directive.
     fn parse_include(&mut self, lexer: &mut Lexer) -> Result<Directive> {
         let path = self.expect_argument(lexer, "Include path")?;
+        // A path split by a continuation (`Include rules/a\<LF>b.conf`) is refused
+        // before anything is read.
+        self.refuse_split_word(lexer)?;
 
         // Resolve relative paths (including globs) against the including file's
         // directory. A glob pattern never `exists()` as a literal path, so it is
@@ -1163,6 +1207,83 @@ mod tests {
         }
         Parser::new()
             .parse("SecRule ARGS \\\n  \"@rx x\" \\\n \"id:1,\\\n phase:1,deny\"\n")
+            .unwrap();
+    }
+
+    #[test]
+    fn a_split_word_is_refused_at_the_end_of_the_text_and_before_an_include_reads() {
+        // Found by review: the check ran only when another token followed.
+        for (text, at) in [
+            ("SecRuleRemoveById 9421\\\n00", "1:23"),
+            ("SecRule ARGS:a\\\nb \"@rx x\" \"id:1,deny\"", "1:15"),
+            ("SecRuleRemoveByTag attack-\\\nsqli\n", "1:27"),
+            ("SecRuleRemoveByMsg SQL\\\nInjection", "1:23"),
+        ] {
+            let err = Parser::new().parse(text).unwrap_err().to_string();
+            assert!(
+                err.contains("continuation inside a word") && err.contains(at),
+                "{text:?}: {err}"
+            );
+        }
+        Parser::new()
+            .parse("SecRuleRemoveByMsg SQL \\\n Injection")
+            .unwrap();
+        // The split path is refused before the file it names is read.
+        let dir = tempfile::tempdir().unwrap();
+        let entry = dir.path().join("entry.conf");
+        std::fs::write(dir.path().join("ab.conf"), "Include entry.conf\n").unwrap();
+        std::fs::write(&entry, "Include a\\\nb.conf\n").unwrap();
+        let err = Parser::new().parse_file(&entry).unwrap_err().to_string();
+        assert!(
+            err.contains("continuation inside a word") && !err.contains("cycle"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn include_reads_at_most_max_included_files() {
+        // Each file includes the next twice: depth 13, 8191 reads.
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..13 {
+            let text = if i < 12 {
+                format!("Include f{n}.conf\nInclude f{n}.conf\n", n = i + 1)
+            } else {
+                String::new()
+            };
+            std::fs::write(dir.path().join(format!("f{i}.conf")), text).unwrap();
+        }
+        let start = std::time::Instant::now();
+        let err = Parser::new()
+            .parse_file(&dir.path().join("f0.conf"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("more than 4096 files"), "{err}");
+        assert!(start.elapsed() < std::time::Duration::from_secs(10));
+    }
+
+    #[test]
+    fn stray_backslashes_and_the_deepest_include_fit_a_small_stack() {
+        // 1 MiB of stray backslashes recursed once per backslash; and 32 levels of
+        // Include on the stack a wasm module has.
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..MAX_INCLUDE_DEPTH {
+            let next = if i + 1 < MAX_INCLUDE_DEPTH {
+                format!("Include f{}.conf\n", i + 1)
+            } else {
+                "SecRuleEngine On\n".into()
+            };
+            std::fs::write(dir.path().join(format!("f{i}.conf")), next).unwrap();
+        }
+        let first = dir.path().join("f0.conf");
+        std::thread::Builder::new()
+            .stack_size(1024 * 1024)
+            .spawn(move || {
+                let text = format!("{} SecRuleEngine On\n", "\\".repeat(1 << 20));
+                let _ = Parser::new().parse(&text);
+                Parser::new().parse_file(&first).unwrap();
+            })
+            .unwrap()
+            .join()
             .unwrap();
     }
 
