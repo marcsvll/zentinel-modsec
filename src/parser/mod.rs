@@ -39,7 +39,7 @@ pub use variable::{Selection, VariableName, VariableSpec, XmlTarget};
 
 use crate::error::{Error, Result, SourceLocation};
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Parser for ModSecurity configuration files.
 pub struct Parser {
@@ -56,7 +56,17 @@ pub struct Parser {
     /// The comment on the line right above the directive being parsed, as
     /// the lexer counts lines, if that line is one.
     comment_above: Option<String>,
+    /// The files being read, outermost first: a file already here is an
+    /// `Include` cycle, and the stack is at most [`MAX_INCLUDE_DEPTH`] deep.
+    include_stack: Vec<PathBuf>,
+    /// `Include` reads the files it names; off, it only records them.
+    follow_includes: bool,
 }
+
+/// How deep `Include` may nest. ModSecurity v3 has no limit (a cycle reads
+/// until it runs out of file descriptors); configurations nest two or three
+/// levels.
+pub const MAX_INCLUDE_DEPTH: usize = 32;
 
 impl Parser {
     /// Create a new parser.
@@ -66,7 +76,19 @@ impl Parser {
             location: SourceLocation::default(),
             default_actions: HashMap::new(),
             comment_above: None,
+            include_stack: Vec::new(),
+            follow_includes: true,
         }
+    }
+
+    /// Whether `Include` reads the files it names (the default). Off, an
+    /// `Include` is only returned as a directive, its path resolved and not
+    /// read: a tool that lists a configuration's files (`neblina migrate`), or
+    /// one that refuses them, reads nothing it was not given.
+    #[must_use]
+    pub fn follow_includes(mut self, follow: bool) -> Self {
+        self.follow_includes = follow;
+        self
     }
 
     /// Parse a configuration string.
@@ -102,6 +124,16 @@ impl Parser {
         while let Some(token) = lexer.next_token() {
             self.location.line = token.line;
             self.location.column = token.column;
+            if let Some((line, column)) = lexer.split_word() {
+                self.location.line = line;
+                self.location.column = column;
+                return Err(Error::parse(
+                    "a line continuation inside a word: ModSecurity v3 reads two words \
+                     there; put the continuation between words"
+                        .to_string(),
+                    self.location.to_string(),
+                ));
+            }
 
             match token.kind {
                 TokenKind::Directive(name) => {
@@ -171,12 +203,40 @@ impl Parser {
     }
 
     /// Parse a configuration file.
+    ///
+    /// A file that is already being read (an `Include` cycle) or one more than
+    /// [`MAX_INCLUDE_DEPTH`] files deep is refused: the parser reads an
+    /// included file by recursion, and either would exhaust the stack.
     pub fn parse_file(&mut self, path: &Path) -> Result<()> {
+        let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        if let Some(first) = self.include_stack.iter().position(|p| *p == canonical) {
+            let cycle: Vec<String> = self
+                .include_stack
+                .get(first..)
+                .unwrap_or_default()
+                .iter()
+                .chain(std::iter::once(&canonical))
+                .map(|p| p.display().to_string())
+                .collect();
+            return Err(Error::parse(
+                format!("Include cycle: {}", cycle.join(" includes ")),
+                self.location.to_string(),
+            ));
+        }
+        if self.include_stack.len() >= MAX_INCLUDE_DEPTH {
+            return Err(Error::parse(
+                format!("Include nested more than {MAX_INCLUDE_DEPTH} files deep"),
+                self.location.to_string(),
+            ));
+        }
         let content = std::fs::read_to_string(path).map_err(|e| Error::RuleFileLoad {
             path: path.to_path_buf(),
             source: e,
         })?;
-        self.parse_with_location(&content, Some(path))
+        self.include_stack.push(canonical);
+        let parsed = self.parse_with_location(&content, Some(path));
+        self.include_stack.pop();
+        parsed
     }
 
     /// Parse files matching a glob pattern.
@@ -195,17 +255,27 @@ impl Parser {
         let paths = glob::glob(pattern)
             .map_err(|e| Error::parse(format!("invalid glob pattern: {}", e), pattern))?;
 
+        let mut read = 0usize;
         for entry in paths {
             match entry {
                 Ok(path) => {
                     if path.is_file() {
                         self.parse_file(&path)?;
+                        read = read.saturating_add(1);
                     }
                 }
                 Err(e) => {
                     tracing::warn!(error = %e, "error reading glob entry");
                 }
             }
+        }
+        // As in ModSecurity v3, which refuses an Include that opens no file: a
+        // mistyped path would otherwise load none of its rules, silently.
+        if read == 0 {
+            return Err(Error::parse(
+                format!("Include {pattern}: no file matches"),
+                self.location.to_string(),
+            ));
         }
 
         Ok(())
@@ -665,7 +735,9 @@ impl Parser {
             };
 
         // Parse the included file(s)
-        self.parse_glob(&resolved_path)?;
+        if self.follow_includes {
+            self.parse_glob(&resolved_path)?;
+        }
 
         Ok(Directive::Include(resolved_path.into()))
     }
@@ -995,6 +1067,105 @@ mod tests {
             .parse("SecResponseBodyMimeType \"  \"\n")
             .is_err());
     }
+    #[test]
+    fn an_include_cycle_is_a_load_error() {
+        // It recursed until the stack overflowed and the process aborted.
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.conf");
+        let b = dir.path().join("b.conf");
+        std::fs::write(&a, "SecRuleEngine On\nInclude b.conf\n").unwrap();
+        std::fs::write(&b, "Include a.conf\n").unwrap();
+        let err = Parser::new().parse_file(&a).unwrap_err().to_string();
+        assert!(
+            err.contains("Include cycle") && err.contains("b.conf:1:1"),
+            "{err}"
+        );
+        std::fs::write(&a, "Include *.conf\n").unwrap();
+        let err = Parser::new().parse_file(&a).unwrap_err().to_string();
+        assert!(err.contains("Include cycle"), "{err}");
+        // The same file twice, one after the other, is no cycle.
+        std::fs::write(&a, "Include b.conf\nInclude b.conf\n").unwrap();
+        std::fs::write(&b, "SecRuleEngine On\n").unwrap();
+        let mut parser = Parser::new();
+        parser.parse_file(&a).unwrap();
+        assert_eq!(
+            parser.directives.len(),
+            4,
+            "two includes, each with its file's directive"
+        );
+    }
+
+    #[test]
+    fn include_nests_at_most_max_include_depth() {
+        let dir = tempfile::tempdir().unwrap();
+        let write_chain = |n: usize| {
+            for i in 0..n {
+                let next = if i + 1 < n {
+                    format!("Include f{}.conf\n", i + 1)
+                } else {
+                    String::new()
+                };
+                std::fs::write(dir.path().join(format!("f{i}.conf")), next).unwrap();
+            }
+        };
+        write_chain(MAX_INCLUDE_DEPTH);
+        Parser::new()
+            .parse_file(&dir.path().join("f0.conf"))
+            .unwrap();
+        write_chain(MAX_INCLUDE_DEPTH + 1);
+        let err = Parser::new()
+            .parse_file(&dir.path().join("f0.conf"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("more than 32"), "{err}");
+    }
+
+    #[test]
+    fn an_include_that_opens_no_file_is_a_load_error() {
+        // As in ModSecurity v3: a mistyped path loaded none of its rules, silently.
+        let dir = tempfile::tempdir().unwrap();
+        let entry = dir.path().join("entry.conf");
+        for include in ["Include missing.conf\n", "Include rules/*.conf\n"] {
+            std::fs::write(&entry, include).unwrap();
+            let err = Parser::new().parse_file(&entry).unwrap_err().to_string();
+            assert!(
+                err.contains("no file matches") && err.contains("entry.conf:1:1"),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn includes_can_be_listed_without_being_read() {
+        let mut parser = Parser::new().follow_includes(false);
+        parser
+            .parse("Include /nowhere/*.conf\nSecRuleEngine On\n")
+            .unwrap();
+        assert!(
+            matches!(&parser.directives[0], Directive::Include(p) if p == Path::new("/nowhere/*.conf"))
+        );
+        assert_eq!(parser.directives.len(), 2);
+    }
+
+    #[test]
+    fn a_line_continuation_inside_a_word_is_a_load_error() {
+        // `Inc\<LF>lude` read as `Include` here and as two words in v3.
+        for (text, at) in [
+            ("Inc\\\nlude /etc/x.conf\n", "1:4"),
+            ("SecRuleEngine On\nSec\\\r\nRuleEngine Off\n", "2:4"),
+            ("SecRule ARGS:a\\\nb \"@rx x\" \"id:1,deny\"\n", "1:15"),
+        ] {
+            let err = Parser::new().parse(text).unwrap_err().to_string();
+            assert!(
+                err.contains("continuation inside a word") && err.contains(at),
+                "{text:?}: {err}"
+            );
+        }
+        Parser::new()
+            .parse("SecRule ARGS \\\n  \"@rx x\" \\\n \"id:1,\\\n phase:1,deny\"\n")
+            .unwrap();
+    }
+
     #[test]
     fn include_refuses_recursive_globs() {
         // Found by fuzzing: `Include //////**///x` walked the whole filesystem.

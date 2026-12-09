@@ -59,6 +59,11 @@ pub struct Lexer<'a> {
     unterminated_quote: Option<(usize, usize)>,
     /// The text of the last comment read, `#` included.
     comment: String,
+    /// Where a line continuation first split a word (the backslash's line and
+    /// column): `Inc\<LF>lude`. ModSecurity v3 ends a word at a continuation, so it
+    /// reads two words there; joining them would read another directive than v3
+    /// does, so the parser refuses it.
+    split_word: Option<(usize, usize)>,
 }
 
 impl<'a> Lexer<'a> {
@@ -72,7 +77,13 @@ impl<'a> Lexer<'a> {
             reported_separators: Vec::new(),
             unterminated_quote: None,
             comment: String::new(),
+            split_word: None,
         }
+    }
+
+    /// Where a line continuation first split a word, if one did.
+    pub(super) fn split_word(&self) -> Option<(usize, usize)> {
+        self.split_word
     }
 
     /// The text of the comment the last [`TokenKind::Comment`] was, `#`
@@ -371,11 +382,19 @@ impl<'a> Lexer<'a> {
         while let Some(&c) = self.input.peek() {
             if c == '\\' {
                 // Check for line continuation
+                let at = (self.line, self.column);
                 self.advance();
                 self.skip_cr_before_lf();
                 if self.peek() == Some('\n') {
                     self.advance();
-                    // Continue reading on next line
+                    // A word goes on after the continuation: v3 reads two words.
+                    let goes_on = self
+                        .input
+                        .peek()
+                        .is_some_and(|&n| !n.is_whitespace() && !matches!(n, '"' | '\'' | '#'));
+                    if !s.is_empty() && goes_on {
+                        self.split_word.get_or_insert(at);
+                    }
                     continue;
                 } else {
                     // Not a line continuation, include the backslash
@@ -430,12 +449,20 @@ mod tests {
     }
 
     #[test]
-    fn test_lex_line_continuation() {
-        // Line continuation in middle of word should join them
-        let mut lexer = Lexer::new("Sec\\\nRule");
-        let token = lexer.next_token().unwrap();
-        // Should be joined into "SecRule" and recognized as a directive
-        assert!(matches!(token.kind, TokenKind::Directive(s) if s == "SecRule"));
+    fn test_lex_line_continuation_inside_a_word_is_reported() {
+        // ModSecurity v3 ends a word at a continuation; the parser refuses one
+        // that splits a word.
+        for (input, at) in [
+            ("Sec\\\nRule", Some((1, 4))),
+            ("SecRule ARGS:a\\\r\nb", Some((1, 15))),
+            ("SecRule ARGS \\\n  REQUEST_URI", None),
+            ("SecRule ARGS\\\n \"@rx a\"", None),
+            ("SecRule ARGS\\\n\"@rx a\"", None),
+        ] {
+            let mut lexer = Lexer::new(input);
+            while lexer.next_token().is_some() {}
+            assert_eq!(lexer.split_word(), at, "{input:?}");
+        }
     }
 
     #[test]
