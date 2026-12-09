@@ -871,8 +871,10 @@ impl Parser {
 
     /// Skip to end of current line.
     fn skip_to_end_of_line(&self, lexer: &mut Lexer) {
+        // A comment token takes its line end with it: the line ends there too (waiting
+        // for the next line end dropped the whole next line, a rule included).
         while let Some(token) = lexer.next_token() {
-            if matches!(token.kind, TokenKind::Newline) {
+            if matches!(token.kind, TokenKind::Newline | TokenKind::Comment) {
                 break;
             }
         }
@@ -1208,6 +1210,32 @@ mod tests {
         Parser::new()
             .parse("SecRule ARGS \\\n  \"@rx x\" \\\n \"id:1,\\\n phase:1,deny\"\n")
             .unwrap();
+    }
+
+    #[test]
+    fn a_comment_ending_a_skipped_directive_keeps_the_next_line() {
+        // Found by neblina's security review of 0.20.0: the comment took its line end,
+        // and the skip went on to the end of the next line, which never ran.
+        for first in [
+            "SecComponentSignature x #c",
+            "SecCollectionTimeout 600 # seconds",
+            "SecResponseBodyMimeTypesClear #c",
+            "SecStatusEngine On #c",
+            "SecRuleUpdateActionById 1 \"pass\" #c",
+        ] {
+            let mut parser = Parser::new();
+            parser
+                .parse(&format!(
+                    "{first}\nSecRule ARGS \"@contains a\" \"id:2,phase:1,deny\"\n"
+                ))
+                .unwrap();
+            let rules = parser
+                .directives
+                .iter()
+                .filter(|d| matches!(d, Directive::SecRule(_)))
+                .count();
+            assert_eq!(rules, 1, "{first:?}");
+        }
     }
 
     #[test]
