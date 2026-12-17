@@ -363,6 +363,62 @@ fn request_body_access_off_suppresses_body_arguments() {
     );
 }
 
+/// A host that lets a body through unread (neblina's `body.on_limit: pass`) runs
+/// phase 2 without it: the rules on the query still run, and an empty multipart
+/// body is not a body error (rule 200002 would refuse it).
+#[test]
+fn a_host_can_run_phase_2_without_the_body() {
+    let rules = "SecRuleEngine On\n\
+         SecRequestBodyAccess On\n\
+         SecRule REQBODY_ERROR \"!@eq 0\" \"id:200002,phase:2,deny,status:400\"\n\
+         SecRule ARGS \"@contains evil\" \"id:2,phase:2,deny\"";
+    let msc = engine(rules);
+    let run = |uri: &str, unread: bool| {
+        let mut tx = msc.new_transaction();
+        tx.process_uri(uri, "POST", "HTTP/1.1").unwrap();
+        tx.add_request_header("Content-Type", "multipart/form-data; boundary=zz")
+            .unwrap();
+        tx.process_request_headers().unwrap();
+        if unread {
+            tx.set_request_body_access(false);
+        }
+        tx.process_request_body().unwrap();
+        tx.intervention().map(|i| i.status)
+    };
+    // The problem: an empty multipart body is a missing final boundary.
+    assert_eq!(run("/upload", false), Some(400));
+    assert_eq!(run("/upload", true), None, "no body, no body error");
+    assert_eq!(run("/upload?q=evil", true), Some(403), "phase 2 still runs");
+}
+
+/// The host's setting wins over a rule's: set after phase 1, it is the last word on the
+/// body before phase 2 parses it, whatever a phase-1 `ctl:` asked for.
+#[test]
+fn the_hosts_body_access_wins_over_a_phase_1_ctl() {
+    for ctl in [
+        "ctl:requestBodyAccess=On",
+        "ctl:requestBodyProcessor=JSON",
+        "ctl:requestBodyProcessor=MULTIPART",
+        "ctl:requestBodyProcessor=XML",
+    ] {
+        let rules = format!(
+            "SecRuleEngine On\n\
+             SecRequestBodyAccess On\n\
+             SecAction \"id:1,phase:1,pass,nolog,{ctl}\"\n\
+             SecRule REQBODY_ERROR \"!@eq 0\" \"id:200002,phase:2,deny,status:400\""
+        );
+        let msc = engine(&rules);
+        let mut tx = msc.new_transaction();
+        tx.process_uri("/upload", "POST", "HTTP/1.1").unwrap();
+        tx.add_request_header("Content-Type", "multipart/form-data; boundary=zz")
+            .unwrap();
+        tx.process_request_headers().unwrap();
+        tx.set_request_body_access(false);
+        tx.process_request_body().unwrap();
+        assert!(tx.intervention().is_none(), "{ctl}: no body, no body error");
+    }
+}
+
 #[test]
 fn request_body_access_defaults_to_on() {
     let rules = "SecRuleEngine On\n\

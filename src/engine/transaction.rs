@@ -195,6 +195,16 @@ impl Transaction {
         self.prefilter = on;
     }
 
+    /// Whether phase 2 reads the request body, as `ctl:requestBodyAccess` sets it
+    /// from a rule: off, [`Transaction::process_request_body`] runs the phase-2
+    /// rules without parsing a body (no `ARGS_POST`, `FILES` or `REQUEST_BODY`,
+    /// and no `REQBODY_ERROR`). For a host that keeps none of a body it lets
+    /// through unread: a `multipart/form-data` request with no body would
+    /// otherwise report a missing final boundary.
+    pub fn set_request_body_access(&mut self, on: bool) {
+        self.controls.apply(CtlDirective::RequestBodyAccess(on));
+    }
+
     /// Record, from here on, where this transaction spends its time: per phase
     /// and per rule (see [`Profile`]). Off by default; a transaction that is
     /// not profiled pays one branch per rule. The clock reads add their own
