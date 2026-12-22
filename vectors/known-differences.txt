@@ -41,5 +41,10 @@ op rx 11 lookahead is a load error
 op rx 12 lookahead is a load error
 # A network with a prefix longer than the address is a load error, not ignored.
 op ipMatch 16 invalid prefix is a load error
-# A range list with nothing to parse allows no byte here; ModSecurity allows all.
-op validateByteRange 3 an argument with no range allows nothing
+# An entry ModSecurity v3's ValidateByteRange::init rejects (`""`, `xxx`) fails the
+# operator here, as init fails in v3, which also refuses such a rule at load; v3's
+# unit runner evaluates the operator anyway, and the vectors record that. Loading
+# rules here warns about the entry and skips it.
+op validateByteRange 1 an entry v3 rejects fails the operator
+op validateByteRange 2 an entry v3 rejects fails the operator
+op validateByteRange 3 an entry v3 rejects fails the operator

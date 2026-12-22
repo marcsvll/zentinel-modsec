@@ -1,0 +1,2 @@
+SecRuleEngine On
+SecRule ARGS "@validateByteRange 1-99999999999" "id:908,phase:2,deny,t:none"

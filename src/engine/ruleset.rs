@@ -1277,6 +1277,9 @@ fn reject_macro_in_compiled_operand(spec: &OperatorSpec, rule_id: &Option<String
             | OperatorName::IpMatch
             | OperatorName::IpMatchF
             | OperatorName::IpMatchFromFile
+            // A range read from request data could fail at every evaluation;
+            // ModSecurity v3 refuses the macro at load too
+            | OperatorName::ValidateByteRange
     );
     if compiled_from_operand && spec.argument.contains("%{") {
         return Err(crate::error::Error::Config {
@@ -1335,6 +1338,24 @@ fn compile_operator_reporting(
     spec: &OperatorSpec,
     rule_id: &Option<String>,
 ) -> Result<(Arc<dyn Operator>, bool)> {
+    if spec.name == OperatorName::ValidateByteRange {
+        let (operator, invalid) =
+            crate::operators::ValidateByteRangeOperator::parse(&spec.argument);
+        for (entry, reason) in invalid {
+            // ModSecurity v3 rejects the rule (`ValidateByteRange::init`,
+            // src/operators/validate_byte_range.cc). The entry is skipped
+            // instead, as before, so a configuration that loaded still loads
+            // (zentinel-modsec upstream c480fe6 does the same).
+            tracing::warn!(
+                rule_id = %rule_id.as_deref().unwrap_or("(no id)"),
+                entry = %entry,
+                reason = %reason,
+                "@validateByteRange entry is no byte or byte range, so it is \
+                 skipped; ModSecurity v3 rejects the rule"
+            );
+        }
+        return Ok((Arc::new(operator), spec.negated));
+    }
     match compile_operator(spec) {
         Ok(operator) => Ok((operator, spec.negated)),
         Err(e) if spec.name == OperatorName::Rx => {
