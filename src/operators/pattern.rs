@@ -10,9 +10,10 @@ use once_cell::sync::OnceCell;
 
 /// How a pattern is compiled.
 ///
-/// ModSecurity hands patterns to PCRE without its UTF mode: the subject is a
-/// sequence of bytes, `\xHH` and `\x{HH}` are bytes, `.` and a negated class
-/// take one byte, and `\w`, `\s`, `\b` and `(?i)` are ASCII. The CRS is
+/// ModSecurity hands patterns to PCRE without its UTF mode and with DOTALL: the
+/// subject is a sequence of bytes, `\xHH` and `\x{HH}` are bytes, `.` and a
+/// negated class take one byte, a line feed included, and `\w`, `\s`, `\b`
+/// and `(?i)` are ASCII. The CRS is
 /// written for that (942430 spells U+2019 as `\x{e2}\x80\x99`), so that is how
 /// a pattern is read here. A pattern that only makes sense with Unicode
 /// (`\p{L}`, a non-ASCII character in a class, an escape above `\x{FF}`) does
@@ -64,6 +65,9 @@ fn as_bytes_pattern(pattern: &str) -> String {
 
 fn parse(mode: Mode, pattern: &str) -> std::result::Result<regex_syntax::hir::Hir, String> {
     let mut parser = regex_syntax::ParserBuilder::new();
+    // DOTALL, as the pattern is compiled ([`RxOperator::get_regex`]), so that
+    // what the prefilter reads from the parse holds for the program.
+    parser.dot_matches_new_line(true);
     if mode == Mode::Bytes {
         parser.unicode(false).utf8(false);
     }
@@ -148,6 +152,7 @@ impl RxOperator {
             .get_or_init(|| {
                 let compiled = regex::bytes::RegexBuilder::new(&self.pattern_str)
                     .unicode(self.mode == Mode::Characters)
+                    .dot_matches_new_line(true)
                     .build();
                 match compiled {
                     Ok(regex) => Some(regex),

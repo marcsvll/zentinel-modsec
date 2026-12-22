@@ -30,11 +30,16 @@ fn cached_regex(pattern: &str) -> Option<Arc<Regex>> {
         return hit.clone();
     }
     // Over bytes, as `@rx` reads them (a key need not be UTF-8); a pattern
-    // that only makes sense over characters is compiled that way.
-    let compiled = regex::bytes::RegexBuilder::new(pattern)
-        .unicode(false)
-        .build()
-        .or_else(|_| Regex::new(pattern))
+    // that only makes sense over characters is compiled that way. With DOTALL,
+    // as ModSecurity v2 and v3 compile a key regex: `.` takes a line feed.
+    let build = |unicode: bool| {
+        regex::bytes::RegexBuilder::new(pattern)
+            .unicode(unicode)
+            .dot_matches_new_line(true)
+            .build()
+    };
+    let compiled = build(false)
+        .or_else(|_| build(true))
         .ok()
         .map(Arc::new);
     CACHE
