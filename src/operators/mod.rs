@@ -40,6 +40,8 @@ pub fn compile_operator(spec: &OperatorSpec) -> Result<Arc<dyn Operator>> {
     let name = &spec.name;
     let argument = &spec.argument;
     match name {
+        // A negated `@rx` anchors to the whole value (RxOperator)
+        OperatorName::Rx if spec.negated => Ok(Arc::new(RxOperator::whole_value(argument)?)),
         OperatorName::Rx => Ok(Arc::new(RxOperator::new(argument)?)),
         OperatorName::Pm => Ok(Arc::new(PmOperator::new(argument)?)),
         OperatorName::PmFromFile | OperatorName::Pmf => {

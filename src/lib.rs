@@ -48,6 +48,7 @@
 pub mod actions;
 pub mod engine;
 pub mod error;
+mod line_regex;
 pub mod operators;
 pub mod parser;
 pub mod prefilter;

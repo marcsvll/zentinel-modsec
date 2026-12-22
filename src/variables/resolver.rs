@@ -38,10 +38,7 @@ fn cached_regex(pattern: &str) -> Option<Arc<Regex>> {
             .dot_matches_new_line(true)
             .build()
     };
-    let compiled = build(false)
-        .or_else(|_| build(true))
-        .ok()
-        .map(Arc::new);
+    let compiled = build(false).or_else(|_| build(true)).ok().map(Arc::new);
     CACHE
         .write()
         .unwrap_or_else(|e| e.into_inner())

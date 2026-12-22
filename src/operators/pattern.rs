@@ -4,6 +4,7 @@
 
 use super::traits::{Operator, OperatorResult};
 use crate::error::{Error, Result};
+use crate::line_regex::LineAnchors;
 use crate::prefilter::Need;
 use aho_corasick::AhoCorasick;
 use once_cell::sync::OnceCell;
@@ -63,11 +64,16 @@ fn as_bytes_pattern(pattern: &str) -> String {
     out
 }
 
-fn parse(mode: Mode, pattern: &str) -> std::result::Result<regex_syntax::hir::Hir, String> {
+/// `pattern` parsed as it is compiled: in `mode`, with DOTALL, and with
+/// multi-line anchors when `lines` (a positive `@rx`), so that what the
+/// prefilter and [`LineAnchors`] read from the parse holds for the programs.
+fn parse(
+    mode: Mode,
+    lines: bool,
+    pattern: &str,
+) -> std::result::Result<regex_syntax::hir::Hir, String> {
     let mut parser = regex_syntax::ParserBuilder::new();
-    // DOTALL, as the pattern is compiled ([`RxOperator::get_regex`]), so that
-    // what the prefilter reads from the parse holds for the program.
-    parser.dot_matches_new_line(true);
+    parser.dot_matches_new_line(true).multi_line(lines);
     if mode == Mode::Bytes {
         parser.unicode(false).utf8(false);
     }
@@ -75,6 +81,20 @@ fn parse(mode: Mode, pattern: &str) -> std::result::Result<regex_syntax::hir::Hi
 }
 
 /// Regex operator (@rx) with lazy compilation.
+///
+/// A positive `@rx` ([`RxOperator::new`]) has line anchors, as ModSecurity v3
+/// compiles it (PCRE's MULTILINE): `^` and `$` also match at a line feed, but
+/// `^` not after one that ends the value, as in PCRE; `\A` and `\z` anchor
+/// the whole value. A negated one ([`RxOperator::whole_value`]) anchors to the
+/// whole value, as in v2 and Coraza, so an allow-list never accepts a value
+/// because one of its lines matches (ADR-0045 in neblina). A positive pattern
+/// with a line anchor has a second program, built at the first value that
+/// holds a line feed; a value without one matches the same with either. On a
+/// value with a line feed the multi-line program says whether the pattern
+/// matches, and the match and its groups are the whole-value program's when
+/// it has one: a chain that reads a capture (CRS 920440's `\.([^.]+)$` feeds
+/// `TX:1` to `@within`) sees the same group as on a value without line
+/// anchors.
 ///
 /// The pattern's *syntax* is validated when the rule is loaded, but the
 /// automaton is only built on first use — CRS defines hundreds of regex rules
@@ -94,6 +114,15 @@ pub struct RxOperator {
     /// that passes syntax validation but cannot be built (an oversized
     /// program, say) is reported once rather than retried per request.
     compiled: OnceCell<Option<Compiled>>,
+    /// The pattern's line anchors, read from its parse; `None` for a pattern
+    /// with none. A negated pattern has one only where its author wrote
+    /// `(?m)`; PCRE's rule for a final line feed applies there too.
+    anchors: Option<LineAnchors>,
+    /// Whether a value with a line feed runs the multi-line program: a
+    /// positive pattern with a line anchor.
+    multi_line: bool,
+    /// The multi-line program, as `compiled`.
+    compiled_lines: OnceCell<Option<Compiled>>,
 }
 
 impl RxOperator {
@@ -103,8 +132,21 @@ impl RxOperator {
     /// compiler would, without building the automaton, so loading stays fast
     /// while a malformed pattern fails loudly at load instead of turning into
     /// a rule that can never match.
+    ///
+    /// For a positive `@rx`: `^` and `$` also anchor at a line feed.
     #[inline]
     pub fn new(pattern: &str) -> Result<Self> {
+        Self::with_lines(pattern, true)
+    }
+
+    /// A regex operator whose `^` and `$` anchor to the whole value, for a
+    /// negated `@rx`.
+    #[inline]
+    pub fn whole_value(pattern: &str) -> Result<Self> {
+        Self::with_lines(pattern, false)
+    }
+
+    fn with_lines(pattern: &str, lines: bool) -> Result<Self> {
         if pattern.is_empty() {
             return Err(Error::RegexCompile {
                 pattern: pattern.to_string(),
@@ -113,15 +155,16 @@ impl RxOperator {
         }
 
         let as_bytes = as_bytes_pattern(pattern);
-        let (mode, pattern, need, literals) = match parse(Mode::Bytes, &as_bytes) {
+        let (mode, pattern, need, literals, hir) = match parse(Mode::Bytes, lines, &as_bytes) {
             Ok(hir) => (
                 Mode::Bytes,
                 as_bytes.as_str(),
                 Need::of_regex(&hir),
                 crate::prefilter::regex_literals(&hir),
+                hir,
             ),
-            Err(_) => match parse(Mode::Characters, pattern) {
-                Ok(_) => (Mode::Characters, pattern, None, None),
+            Err(_) => match parse(Mode::Characters, lines, pattern) {
+                Ok(hir) => (Mode::Characters, pattern, None, None, hir),
                 Err(error) => {
                     return Err(Error::RegexCompile {
                         pattern: pattern.to_string(),
@@ -131,12 +174,16 @@ impl RxOperator {
             },
         };
 
+        let anchors = Some(LineAnchors::of(&hir)).filter(|a| a.anchors_lines);
         Ok(Self {
             pattern_str: pattern.to_string(),
             mode,
             need,
             literals,
             compiled: OnceCell::new(),
+            multi_line: lines && anchors.is_some(),
+            anchors,
+            compiled_lines: OnceCell::new(),
         })
     }
 
@@ -147,43 +194,88 @@ impl RxOperator {
     /// build, for instance. It is reported once, because a rule that cannot
     /// match must not do so silently.
     #[inline]
-    fn get_regex(&self) -> Option<&Compiled> {
-        self.compiled
-            .get_or_init(|| {
-                let compiled = regex::bytes::RegexBuilder::new(&self.pattern_str)
-                    .unicode(self.mode == Mode::Characters)
-                    .dot_matches_new_line(true)
-                    .build();
-                match compiled {
-                    Ok(regex) => Some(regex),
-                    Err(e) => {
-                        tracing::error!(
-                            pattern = %self.pattern_str,
-                            error = %e,
-                            "regex could not be compiled at first use; this rule can never match"
-                        );
-                        None
-                    }
+    fn get_regex(&self, multi_line: bool) -> Option<&Compiled> {
+        let cell = if multi_line {
+            &self.compiled_lines
+        } else {
+            &self.compiled
+        };
+        cell.get_or_init(|| {
+            let compiled = regex::bytes::RegexBuilder::new(&self.pattern_str)
+                .unicode(self.mode == Mode::Characters)
+                .dot_matches_new_line(true)
+                .multi_line(multi_line)
+                .build();
+            match compiled {
+                Ok(regex) => Some(regex),
+                Err(e) if multi_line => {
+                    tracing::error!(
+                        pattern = %self.pattern_str,
+                        error = %e,
+                        "multi-line program could not be compiled; values with a line feed use the whole-value program"
+                    );
+                    None
                 }
-            })
-            .as_ref()
+                Err(e) => {
+                    tracing::error!(
+                        pattern = %self.pattern_str,
+                        error = %e,
+                        "regex could not be compiled at first use; this rule can never match"
+                    );
+                    None
+                }
+            }
+        })
+        .as_ref()
     }
 }
 
 impl Operator for RxOperator {
     fn execute(&self, value: &[u8]) -> OperatorResult {
-        let Some(regex) = self.get_regex() else {
+        let Some(whole) = self.get_regex(false) else {
             return OperatorResult::no_match();
         };
+        // PCRE's final line feed matters only for a pattern with a line
+        // anchor, on a value with a line feed
+        let anchors = self
+            .anchors
+            .filter(|_| memchr::memchr(b'\n', value).is_some());
 
         // Nearly every value matches nothing. Asking for the groups reserves
         // room for all of them before searching -- several hundred bytes for
         // the larger CRS patterns, on every value of every rule -- so ask
         // first whether there is a match at all, which reserves nothing.
-        if !regex.is_match(value) {
-            return OperatorResult::no_match();
-        }
-        let Some(captures) = regex.captures(value) else {
+        let captures = match anchors {
+            None => {
+                if !whole.is_match(value) {
+                    return OperatorResult::no_match();
+                }
+                whole.captures(value)
+            }
+            Some(anchors) => {
+                // A multi-line program that cannot be built falls back to the
+                // whole-value one, which matches a subset
+                let lines = if self.multi_line {
+                    self.get_regex(true).unwrap_or(whole)
+                } else {
+                    whole
+                };
+                if !lines.is_match(value) {
+                    return OperatorResult::no_match();
+                }
+                // The whole-value match when there is one, then the
+                // multi-line one; either unless it is the empty match after a
+                // final line feed that PCRE's `^` does not give (then that
+                // program has no other)
+                let pcre = |regex: &Compiled| {
+                    regex
+                        .captures(value)
+                        .filter(|c| c.get(0).is_some_and(|m| anchors.is_pcre(value, m.start())))
+                };
+                pcre(whole).or_else(|| pcre(lines))
+            }
+        };
+        let Some(captures) = captures else {
             return OperatorResult::no_match();
         };
         OperatorResult {
